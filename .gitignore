@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+*.db
+*.db-journal
+uploads/
+backups/
+*.bak*
+*.roto*

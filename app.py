@@ -1,104 +1,128 @@
-import os
 import json
-import secrets
+import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
-from flask import Flask, request, jsonify, session, render_template_string, Response, send_from_directory
+from io import BytesIO
+from urllib.parse import quote
+from flask import Flask, request, redirect, url_for, session, send_file, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
+from fpdf import FPDF
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
-DEFAULT_PRO_CODE = os.environ.get("PRO_CODE", "")
-SOPORTE_WHATSAPP = os.environ.get("SOPORTE_WHATSAPP", "573053341662")
-FREE_LIMIT_PER_MONTH = int(os.environ.get("FREE_LIMIT", "3"))
-DEFAULT_EXTRA_PACK = int(os.environ.get("EXTRA_COT_PACK", "5"))
-DB_PATH = os.environ.get("DB_PATH", "servuyec_comercial.db")
-UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "uploads/comprobantes")
-BACKUP_DIR = os.environ.get("BACKUP_DIR", "backups")
-LLAVE_BREB_SERVUYEC = os.environ.get("LLAVE_BREB", "@NEQUIOSC90242")
-PRECIO_MENSUAL_COP = int(os.environ.get("PRECIO_MENSUAL_COP", "25000"))
 
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-os.makedirs(BACKUP_DIR, exist_ok=True)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "servuyec.db")
+app.secret_key = os.environ.get("SECRET_KEY") or "servuyec_clave_2026_cambia_en_produccion"
+
+FREE_QUOTA = int(os.environ.get("FREE_QUOTA") or 5)
+PRECIO_PRO_COP = os.environ.get("PRECIO_PRO_COP") or "29900"
+COBRO_APP_METODO = os.environ.get("COBRO_APP_METODO") or "Nequi Bre-B"
+COBRO_APP_CUENTA = os.environ.get("LLAVE_BREB") or "@NEQUIOSC90242"
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
+
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+
+class _PgCursorProxy:
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    def execute(self, sql, params=()):
+        q = sql.replace("?", "%s")
+        q_up = q.strip().upper()
+        is_insert = q_up.startswith("INSERT INTO") and "RETURNING" not in q_up
+        if is_insert:
+            q = q.rstrip().rstrip(";") + " RETURNING id;"
+        self._cur.execute(q, params)
+        if is_insert:
+            row = self._cur.fetchone()
+            if row:
+                self.lastrowid = row["id"] if isinstance(row, dict) else row[0]
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+class _PgConnProxy:
+    def __init__(self, raw_conn):
+        self._raw = raw_conn
+
+    def cursor(self):
+        import psycopg2.extras
+        return _PgCursorProxy(self._raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor))
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        return cur.execute(sql, params)
+
+    def commit(self):
+        self._raw.commit()
+
+    def close(self):
+        self._raw.close()
+
+def get_conn():
+    if DATABASE_URL:
+        import psycopg2
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        raw = psycopg2.connect(url)
+        return _PgConnProxy(raw)
+    carpeta = os.path.dirname(DB_PATH)
+    if carpeta:
+        os.makedirs(carpeta, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
     return conn
 
 
 def init_db():
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS usuarios (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nombre TEXT NOT NULL,
-            usuario_login TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            es_pro INTEGER DEFAULT 0,
-            vence_pro TEXT DEFAULT '',
-            cotizaciones_extra INTEGER DEFAULT 0,
-            creado_en TEXT NOT NULL
-        )
-    """)
-    try:
-        c.execute("ALTER TABLE usuarios ADD COLUMN cotizaciones_extra INTEGER DEFAULT 0")
-    except Exception:
-        pass
+    conn = get_conn()
+    cur = conn.cursor()
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS perfiles (
-            usuario_id INTEGER PRIMARY KEY,
-            negocio TEXT DEFAULT 'Servicios Técnicos Pro',
-            telefono TEXT DEFAULT '',
-            ciudad TEXT DEFAULT 'Cali, Colombia',
-            datos_pago TEXT DEFAULT 'Nequi Bre-B: @NEQUIOSC90242',
-            garantia TEXT DEFAULT 'Garantía de 30 días sobre mano de obra.',
-            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
-        )
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS usuarios (
+            id SERIAL PRIMARY KEY,
+            acceso TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            nombre_comercial TEXT NOT NULL DEFAULT 'Mi Negocio',
+            telefono TEXT NOT NULL DEFAULT '',
+            ciudad TEXT NOT NULL DEFAULT 'Cali, Colombia',
+            cuentas_pago TEXT NOT NULL DEFAULT '',
+            nota_garantia TEXT NOT NULL DEFAULT 'Garantía de 30 días sobre mano de obra.',
+            cotizaciones_restantes INTEGER NOT NULL DEFAULT 5,
+            plan_pro INTEGER NOT NULL DEFAULT 0,
+            creado_en TEXT NOT NULL,
+            actualizado_en TEXT NOT NULL
+        );
     """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS cotizaciones (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ordenes (
+            id SERIAL PRIMARY KEY,
             usuario_id INTEGER NOT NULL,
-            numero TEXT NOT NULL,
-            fecha TEXT NOT NULL,
-            cliente_nombre TEXT NOT NULL,
-            cliente_tel TEXT DEFAULT '',
-            servicio_titulo TEXT NOT NULL,
-            items_json TEXT NOT NULL,
+            numero_orden TEXT NOT NULL UNIQUE,
+            cliente_nombre TEXT NOT NULL DEFAULT '',
+            cliente_whatsapp TEXT NOT NULL DEFAULT '',
+            trabajo TEXT NOT NULL DEFAULT '',
+            items_json TEXT NOT NULL DEFAULT '[]',
             total REAL NOT NULL DEFAULT 0,
-            abono REAL NOT NULL DEFAULT 0,
+            anticipo REAL NOT NULL DEFAULT 0,
+            saldo REAL NOT NULL DEFAULT 0,
             estado TEXT NOT NULL DEFAULT 'Pendiente',
-            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS comprobantes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            usuario_id INTEGER NOT NULL,
-            archivo_nombre TEXT NOT NULL,
-            codigo_liberado TEXT NOT NULL DEFAULT 'PENDIENTE',
-            estado TEXT NOT NULL DEFAULT 'Pendiente',
+            pago_metodo_snapshot TEXT NOT NULL DEFAULT '',
+            telefono_snapshot TEXT NOT NULL DEFAULT '',
             creado_en TEXT NOT NULL,
             FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
-        )
+        );
     """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS codigos_cotizacion (
-            codigo TEXT PRIMARY KEY,
-            usuario_id INTEGER NOT NULL,
-            cantidad INTEGER NOT NULL DEFAULT 5,
-            usado INTEGER NOT NULL DEFAULT 0,
-            creado_en TEXT NOT NULL,
-            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
-        )
-    """)
+
     conn.commit()
     conn.close()
 
@@ -106,1270 +130,933 @@ def init_db():
 init_db()
 
 
-def login_requerido(fn):
+def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        uid = session.get("usuario_id")
-        if not uid:
-            return jsonify({"error": "Sesión no iniciada", "auth": False}), 401
+        if "usuario_id" not in session:
+            return redirect(url_for("auth"))
         return fn(*args, **kwargs)
     return wrapper
 
 
-def admin_requerido(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not ADMIN_KEY:
-            return jsonify({"error": "ADMIN_KEY no configurada en el servidor"}), 503
-        clave = (
-            request.headers.get("X-Admin-Key")
-            or request.args.get("admin_key")
-            or (request.get_json(silent=True) or {}).get("admin_key")
-            or ""
-        )
-        if clave != ADMIN_KEY:
-            return jsonify({"error": "No autorizado"}), 403
-        return fn(*args, **kwargs)
-    return wrapper
+def get_usuario():
+    uid = session.get("usuario_id")
+    if not uid:
+        return None
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM usuarios WHERE id = ?;", (uid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
 
 
-def usuario_es_pro_activo(row_usuario):
-    if not row_usuario or not row_usuario["es_pro"]:
-        return False
-    vence = (row_usuario["vence_pro"] or "").strip()
-    if not vence:
-        return True
+def safe_pdf(txt) -> str:
+    if txt is None:
+        return ""
+    return str(txt).encode("latin-1", errors="replace").decode("latin-1")
+
+
+def fmt_cop(val) -> str:
     try:
-        return datetime.strptime(vence, "%Y-%m-%d").date() >= datetime.now().date()
-    except ValueError:
-        return bool(row_usuario["es_pro"])
+        n = float(val or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    return f"${n:,.0f}".replace(",", ".")
 
 
-@app.route("/manifest.json")
-def manifest():
-    data = {
-        "name": "Servuyec - Cotizaciones y Cobros",
-        "short_name": "Servuyec",
-        "start_url": "/",
-        "display": "standalone",
-        "background_color": "#f1f5f9",
-        "theme_color": "#1d4ed8",
-        "icons": []
-    }
-    return Response(json.dumps(data), mimetype="application/manifest+json")
-
-
-@app.route("/sw.js")
-def service_worker():
-    js = """
-self.addEventListener('install', e => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('fetch', e => {
-    if (e.request.method !== 'GET') return;
-    e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
-});
-"""
-    return Response(js, mimetype="application/javascript")
-
-
-HTML_APP = """
-<!DOCTYPE html>
+AUTH_TEMPLATE = """
+<!doctype html>
 <html lang="es">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="theme-color" content="#1d4ed8">
-    <link rel="manifest" href="/manifest.json">
-    <title>Servuyec - Cotizaciones, Órdenes y Cobros</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
-    <style>
-        body { -webkit-tap-highlight-color: transparent; }
-        .tab-active { color: #2563eb; border-top: 2px solid #2563eb; font-weight: 700; }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Servuyec</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+           background: #f1f5f9; color: #0f172a; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .box { width: 100%; max-width: 420px; background: #ffffff; border-radius: 18px; padding: 28px 22px;
+           box-shadow: 0 10px 25px rgba(15, 23, 42, 0.08); }
+    h1 { margin: 0 0 6px; text-align: center; color: #1d4ed8; font-size: 30px; }
+    .sub { text-align: center; color: #475569; font-size: 14px; margin-bottom: 20px; line-height: 1.4; }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; background: #f1f5f9; padding: 4px; border-radius: 12px; margin-bottom: 18px; }
+    .tab-btn { border: none; background: transparent; padding: 10px; border-radius: 9px; font-weight: 700; font-size: 14px; color: #475569; cursor: pointer; }
+    .tab-btn.active { background: #ffffff; color: #1d4ed8; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    label { display: block; font-size: 14px; font-weight: 600; color: #1e293b; margin-top: 12px; margin-bottom: 5px; }
+    input { width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #cbd5e1; font-size: 15px; color: #0f172a; background: #fff; }
+    input:focus { outline: none; border-color: #2563eb; }
+    .primary-btn { width: 100%; margin-top: 18px; padding: 13px; border: none; border-radius: 12px;
+                   background: #2563eb; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
+    .err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; padding: 10px 12px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
+    .hidden { display: none; }
+  </style>
 </head>
-<body class="bg-slate-100 text-slate-800 min-h-screen">
+<body>
+  <div class="box">
+    <h1>Servuyec</h1>
+    <div class="sub">Cotizaciones PDF, control de saldos y cobros por WhatsApp</div>
 
-    <div id="auth-screen" class="min-h-screen flex items-center justify-center p-4">
-        <div class="bg-white w-full max-w-md rounded-2xl shadow-lg border border-slate-200 p-5 space-y-4">
-            <div class="text-center space-y-1">
-                <h1 class="text-2xl font-extrabold text-blue-700">Servuyec</h1>
-                <p class="text-xs text-slate-500">Cotizaciones PDF, control de saldos y cobros por WhatsApp</p>
-            </div>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
 
-            <div class="grid grid-cols-2 bg-slate-100 p-1 rounded-xl text-xs font-bold">
-                <button type="button" onclick="modoAuth('login')" id="btn-modo-login" class="bg-white text-blue-700 py-2 rounded-lg shadow-sm">Iniciar Sesión</button>
-                <button type="button" onclick="modoAuth('registro')" id="btn-modo-registro" class="text-slate-600 py-2 rounded-lg">Crear Cuenta</button>
-            </div>
-
-            <div id="campo-nombre-reg" class="hidden">
-                <label class="text-xs font-semibold text-slate-600">Tu nombre o nombre del negocio</label>
-                <input type="text" id="auth-nombre" placeholder="Ej: Juan Pérez - Refrigeración" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm mt-1">
-            </div>
-
-            <div>
-                <label class="text-xs font-semibold text-slate-600">Correo o celular de acceso</label>
-                <input type="text" id="auth-usuario" placeholder="Ej: 3151234567 o correo@ejemplo.com" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm mt-1">
-            </div>
-
-            <div>
-                <label class="text-xs font-semibold text-slate-600">Contraseña</label>
-                <input type="password" id="auth-password" placeholder="Mínimo 4 caracteres" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm mt-1">
-            </div>
-
-            <p id="auth-error" class="text-xs text-red-600 font-semibold hidden"></p>
-
-            <button type="button" onclick="enviarAuth()" id="btn-auth-submit" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl shadow text-sm">
-                Entrar a mi cuenta
-            </button>
-        </div>
+    <div class="tabs">
+      <button type="button" id="btnLogin" class="tab-btn {% if modo != 'registro' %}active{% endif %}" onclick="setModo('login')">Iniciar Sesión</button>
+      <button type="button" id="btnReg" class="tab-btn {% if modo == 'registro' %}active{% endif %}" onclick="setModo('registro')">Crear Cuenta</button>
     </div>
 
-    <div id="app-screen" class="hidden pb-24">
-        <header class="bg-blue-700 text-white px-4 py-3 shadow-md sticky top-0 z-20 flex justify-between items-center gap-2">
-            <div class="min-w-0">
-                <h1 class="text-lg font-bold tracking-tight truncate" id="hdr-negocio">Servuyec</h1>
-                <p class="text-xs text-blue-200 truncate" id="hdr-plan">Plan Gratis</p>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-                <button type="button" onclick="abrirModalPro()" class="bg-amber-400 text-slate-900 text-xs font-extrabold px-3 py-1.5 rounded-full shadow">
-                    ⭐ PRO
-                </button>
-                <button type="button" onclick="cerrarSesion()" class="bg-blue-800 hover:bg-blue-900 text-white text-xs font-semibold px-2.5 py-1.5 rounded-lg">
-                    Salir
-                </button>
-            </div>
-        </header>
+    <form id="formLogin" method="POST" action="{{ url_for('login') }}" class="{% if modo == 'registro' %}hidden{% endif %}">
+      <label>Correo o celular de acceso</label>
+      <input type="text" name="acceso" placeholder="Ej: 3151234567 o correo@ejemplo.com" required>
 
-        <section class="p-3 grid grid-cols-3 gap-2">
-            <div class="bg-white p-2.5 rounded-xl shadow-sm border border-slate-200">
-                <p class="text-[11px] text-slate-500">Cobrado Mes</p>
-                <p class="text-sm font-bold text-emerald-600" id="stat-cobrado">$0</p>
-            </div>
-            <div class="bg-white p-2.5 rounded-xl shadow-sm border border-slate-200">
-                <p class="text-[11px] text-slate-500">Por Cobrar</p>
-                <p class="text-sm font-bold text-amber-600" id="stat-pendiente">$0</p>
-            </div>
-            <div class="bg-white p-2.5 rounded-xl shadow-sm border border-slate-200">
-                <p class="text-[11px] text-slate-500">Órdenes</p>
-                <p class="text-sm font-bold text-blue-600" id="stat-total">0</p>
-            </div>
-        </section>
+      <label>Contraseña</label>
+      <input type="password" name="password" placeholder="Mínimo 4 caracteres" required>
 
-        <main id="view-nueva" class="px-3 space-y-3">
-            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-200 space-y-3">
-                <h2 class="font-bold text-slate-800 text-base border-b pb-2">Nueva Cotización / Orden</h2>
+      <button type="submit" class="primary-btn">Entrar a mi cuenta</button>
+    </form>
 
-                <div class="grid grid-cols-1 gap-2.5">
-                    <input type="text" id="cli-nombre" placeholder="Nombre del cliente (Ej: Carlos Pérez)" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500">
-                    <input type="tel" id="cli-tel" placeholder="WhatsApp del cliente (Ej: 3151234567)" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500">
-                    <input type="text" id="srv-titulo" placeholder="Trabajo a realizar (Ej: Mantenimiento Aire Acondicionado)" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500">
-                </div>
+    <form id="formReg" method="POST" action="{{ url_for('registro') }}" class="{% if modo != 'registro' %}hidden{% endif %}">
+      <label>Correo o celular de acceso</label>
+      <input type="text" name="acceso" placeholder="Ej: 3151234567 o correo@ejemplo.com" required>
 
-                <div class="pt-2">
-                    <div class="flex justify-between items-center mb-2">
-                        <span class="text-xs font-bold uppercase text-slate-500">Mano de obra y repuestos</span>
-                        <button type="button" onclick="agregarItem()" class="text-xs bg-blue-50 text-blue-700 font-bold px-2.5 py-1 rounded-lg border border-blue-200">+ Agregar ítem</button>
-                    </div>
-                    <div id="items-container" class="space-y-2"></div>
-                </div>
+      <label>Contraseña</label>
+      <input type="password" name="password" placeholder="Mínimo 4 caracteres" required>
 
-                <div class="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
-                    <div class="flex justify-between text-sm">
-                        <span class="text-slate-600">Total Cotización:</span>
-                        <span class="font-extrabold text-base text-slate-900" id="lbl-total">$0</span>
-                    </div>
-                    <div class="flex items-center justify-between gap-2">
-                        <label class="text-xs text-slate-600">Anticipo / Abono ($):</label>
-                        <input type="number" id="inp-abono" value="0" min="0" oninput="recalcularTotal()" class="w-32 border border-slate-300 rounded px-2 py-1 text-right text-sm font-semibold">
-                    </div>
-                    <div class="flex justify-between text-xs pt-1 border-t">
-                        <span class="text-slate-500">Saldo pendiente:</span>
-                        <span class="font-bold text-amber-700" id="lbl-saldo">$0</span>
-                    </div>
-                </div>
+      <label>Nombre comercial o tuyo</label>
+      <input type="text" name="nombre_comercial" placeholder="Ej: Nora loiza" required>
 
-                <button type="button" onclick="guardarYGenerar()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl shadow-md text-sm">
-                    Guardar y Enviar PDF por WhatsApp
-                </button>
-            </div>
-        </main>
+      <label>Teléfono / WhatsApp (sale en el PDF)</label>
+      <input type="text" name="telefono" placeholder="Ej: 3151234567">
 
-        <main id="view-historial" class="px-3 space-y-3 hidden">
-            <div class="flex justify-between items-center">
-                <h2 class="font-bold text-slate-800 text-base">Mis Órdenes y Saldos</h2>
-                <select id="filtro-estado" onchange="cargarCotizaciones()" class="text-xs border rounded-lg px-2 py-1 bg-white">
-                    <option value="TODOS">Todos los estados</option>
-                    <option value="Pendiente">Pendiente</option>
-                    <option value="Abonada">Abonada</option>
-                    <option value="Pagada">Pagada</option>
-                </select>
-            </div>
-            <div id="lista-cotizaciones" class="space-y-2.5"></div>
-        </main>
+      <label>Ciudad</label>
+      <input type="text" name="ciudad" value="Cali, Colombia">
 
-        <main id="view-perfil" class="px-3 space-y-3 hidden">
-            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-200 space-y-3">
-                <h2 class="font-bold text-slate-800 text-base border-b pb-2">Datos de tu Negocio (Salen en el PDF)</h2>
-                <div>
-                    <label class="text-xs font-semibold text-slate-600">Nombre comercial o tuyo</label>
-                    <input type="text" id="prf-negocio" class="w-full border rounded-lg px-3 py-2 text-sm mt-1">
-                </div>
-                <div>
-                    <label class="text-xs font-semibold text-slate-600">Teléfono / WhatsApp</label>
-                    <input type="text" id="prf-telefono" class="w-full border rounded-lg px-3 py-2 text-sm mt-1">
-                </div>
-                <div>
-                    <label class="text-xs font-semibold text-slate-600">Ciudad</label>
-                    <input type="text" id="prf-ciudad" class="w-full border rounded-lg px-3 py-2 text-sm mt-1">
-                </div>
-                <div>
-                    <label class="text-xs font-semibold text-slate-600">Cuentas para recibir pagos (Nequi / Bancolombia)</label>
-                    <input type="text" id="prf-pago" class="w-full border rounded-lg px-3 py-2 text-sm mt-1">
-                </div>
-                <div>
-                    <label class="text-xs font-semibold text-slate-600">Nota de garantía o condiciones</label>
-                    <textarea id="prf-garantia" rows="2" class="w-full border rounded-lg px-3 py-2 text-sm mt-1"></textarea>
-                </div>
-                <button type="button" onclick="guardarPerfil()" class="w-full bg-slate-800 text-white font-bold py-2.5 rounded-xl text-sm">
-                    Guardar Configuración
-                </button>
-            </div>
-        </main>
+      <label>Cuentas para recibir pagos (Nequi / Bancolombia)</label>
+      <input type="text" name="cuentas_pago" placeholder="Ej: Nequi 3151234567 / Bancolombia Ahorros ...">
 
-        <div id="pdf-wrapper" class="hidden">
-            <div id="pdf-content" class="p-6 bg-white text-slate-800 font-sans" style="width: 720px;">
-                <div class="flex justify-between items-start border-b-2 border-blue-700 pb-4">
-                    <div>
-                        <h1 class="text-2xl font-extrabold text-blue-800" id="pdf-negocio"></h1>
-                        <p class="text-xs text-slate-500" id="pdf-ciudad"></p>
-                        <p class="text-xs text-slate-600 font-semibold" id="pdf-tel"></p>
-                    </div>
-                    <div class="text-right">
-                        <span class="bg-blue-100 text-blue-800 text-xs font-bold px-2.5 py-1 rounded">COTIZACIÓN / ORDEN</span>
-                        <p class="text-sm font-bold mt-1" id="pdf-numero"></p>
-                        <p class="text-xs text-slate-500" id="pdf-fecha"></p>
-                    </div>
-                </div>
+      <button type="submit" class="primary-btn">Crear cuenta ({{ free_quota }} cotizaciones gratis)</button>
+    </form>
+  </div>
 
-                <div class="my-4 bg-slate-50 p-3 rounded border border-slate-200">
-                    <p class="text-xs text-slate-500 uppercase font-bold">Cliente</p>
-                    <p class="text-sm font-bold text-slate-800" id="pdf-cli-nombre"></p>
-                    <p class="text-xs text-slate-600" id="pdf-cli-tel"></p>
-                    <p class="text-xs text-blue-700 font-semibold mt-1" id="pdf-servicio"></p>
-                </div>
-
-                <table class="w-full text-left border-collapse my-4 text-sm">
-                    <thead>
-                        <tr class="bg-slate-800 text-white text-xs">
-                            <th class="p-2">Descripción</th>
-                            <th class="p-2 text-center">Cant.</th>
-                            <th class="p-2 text-right">Valor Unit.</th>
-                            <th class="p-2 text-right">Subtotal</th>
-                        </tr>
-                    </thead>
-                    <tbody id="pdf-tabla-items" class="divide-y divide-slate-200"></tbody>
-                </table>
-
-                <div class="flex justify-end mt-4">
-                    <div class="w-64 space-y-1 text-sm">
-                        <div class="flex justify-between"><span>Total:</span><span class="font-bold" id="pdf-total"></span></div>
-                        <div class="flex justify-between text-emerald-700"><span>Abono recibido:</span><span id="pdf-abono"></span></div>
-                        <div class="flex justify-between text-base font-extrabold border-t pt-1 text-slate-900"><span>Saldo pendiente:</span><span id="pdf-saldo"></span></div>
-                    </div>
-                </div>
-
-                <div class="mt-6 pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-1">
-                    <p><strong>Medios de pago:</strong> <span id="pdf-pago"></span></p>
-                    <p><strong>Garantía:</strong> <span id="pdf-garantia"></span></p>
-                    <p id="pdf-watermark" class="text-[10px] text-slate-400 pt-2 text-center">Generado con Servuyec</p>
-                </div>
-            </div>
-        </div>
-
-        <div id="modal-pro" class="fixed inset-0 bg-black/60 hidden items-center justify-center p-4 z-50 overflow-y-auto">
-            <div class="bg-white rounded-2xl max-w-sm w-full p-5 space-y-3 shadow-xl my-auto">
-                <h3 class="text-lg font-extrabold text-slate-900">Activa Servuyec PRO ⭐</h3>
-                <p class="text-xs text-slate-600">El plan gratuito permite hasta <strong id="lbl-limite-free">3</strong> órdenes al mes por cuenta (más cotizaciones extra que hayas canjeado). Pasa a PRO para desbloquear:</p>
-                <ul class="text-xs text-slate-700 space-y-1 list-disc pl-4">
-                    <li>Órdenes y PDF ilimitados en tu cuenta</li>
-                    <li>PDF sin marca de agua de Servuyec</li>
-                    <li>Control de abonos, saldos y cobros</li>
-                </ul>
-                <div class="bg-blue-50 p-3 rounded-xl text-center border border-blue-200 space-y-1">
-                    <p class="text-xs text-blue-700 font-semibold">Suscripción Mensual</p>
-                    <p class="text-2xl font-extrabold text-blue-900" id="lbl-precio-cop">$25.000 COP</p>
-                    <p class="text-xs font-bold text-slate-800 pt-1" id="lbl-llave-breb">Consigna a Nequi: @NEQUIOSC90242</p>
-                    <p class="text-[11px] text-slate-600">Copia la llave, consigna en Nequi y sube tu comprobante aquí para que se apruebe y libere tu código.</p>
-                </div>
-                <button type="button" id="btn-copiar-llave" onclick="copiarLlaveBreB()" class="block w-full text-center bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-xl text-sm shadow">
-                    📋 Copiar llave Bre-B
-                </button>
-                <div class="pt-2 border-t space-y-2">
-                    <p class="text-[11px] font-bold text-slate-700">Sube tu comprobante de Nequi para solicitar código:</p>
-                    <input type="file" id="inp-comprobante" accept="image/*,application/pdf" class="w-full text-xs border border-slate-300 rounded-lg p-1.5 bg-slate-50">
-                    <button type="button" onclick="subirComprobante()" class="w-full bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold py-2 rounded-lg">
-                        Enviar comprobante y solicitar código
-                    </button>
-                    <div id="estado-comprobante" class="text-[11px] text-slate-600 bg-slate-50 p-2 rounded-lg border border-slate-200 hidden"></div>
-                </div>
-                <div class="pt-2 border-t flex gap-2">
-                    <input type="text" id="codigo-activacion" placeholder="Código de activación / cotizaciones" class="border rounded-lg px-2 py-1 text-xs flex-1">
-                    <button type="button" onclick="activarCodigo()" class="bg-slate-800 text-white text-xs px-3 py-1 rounded-lg font-bold">Activar</button>
-                </div>
-                <button type="button" onclick="cerrarModalPro()" class="w-full text-xs text-slate-500 pt-1">Cerrar</button>
-            </div>
-        </div>
-
-        <nav class="fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 grid grid-cols-3 text-center text-xs py-2 z-30">
-            <button type="button" onclick="cambiarVista('nueva')" id="tab-nueva" class="tab-active py-1">➕ Cotizar</button>
-            <button type="button" onclick="cambiarVista('historial')" id="tab-historial" class="text-slate-500 py-1">📋 Órdenes</button>
-            <button type="button" onclick="cambiarVista('perfil')" id="tab-perfil" class="text-slate-500 py-1">⚙️ Mi Negocio</button>
-        </nav>
-    </div>
-
-<script>
-let llaveBrebActual = "@NEQUIOSC90242";
-let modoActualAuth = 'login';
-let estadoCuenta = { es_pro: false, free_limit: 3, cotizaciones_extra: 0, soporte_wa: '573053341662', llave_breb: '@NEQUIOSC90242', precio_cop: 25000 };
-let perfilActual = {};
-
-function formatoCOP(valor) {
-    return '$' + Math.round(valor || 0).toLocaleString('es-CO');
-}
-
-function modoAuth(modo) {
-    modoActualAuth = modo;
-    document.getElementById('auth-error').classList.add('hidden');
-    if (modo === 'login') {
-        document.getElementById('btn-modo-login').className = 'bg-white text-blue-700 py-2 rounded-lg shadow-sm';
-        document.getElementById('btn-modo-registro').className = 'text-slate-600 py-2 rounded-lg';
-        document.getElementById('campo-nombre-reg').classList.add('hidden');
-        document.getElementById('btn-auth-submit').innerText = 'Entrar a mi cuenta';
-    } else {
-        document.getElementById('btn-modo-registro').className = 'bg-white text-blue-700 py-2 rounded-lg shadow-sm';
-        document.getElementById('btn-modo-login').className = 'text-slate-600 py-2 rounded-lg';
-        document.getElementById('campo-nombre-reg').classList.remove('hidden');
-        document.getElementById('btn-auth-submit').innerText = 'Crear cuenta gratis';
+  <script>
+    function setModo(m) {
+      const esReg = m === 'registro';
+      document.getElementById('formLogin').classList.toggle('hidden', esReg);
+      document.getElementById('formReg').classList.toggle('hidden', !esReg);
+      document.getElementById('btnLogin').classList.toggle('active', !esReg);
+      document.getElementById('btnReg').classList.toggle('active', esReg);
     }
-}
+  
+    async function compartirPdfWhatsapp(btn) {
+      const pdfUrl = btn.getAttribute('data-pdf-url');
+      const filename = btn.getAttribute('data-filename') || 'cotizacion.pdf';
+      const wspText = btn.getAttribute('data-wsp-text') || '';
+      const tel = btn.getAttribute('data-tel') || '';
 
-async function enviarAuth() {
-    const errEl = document.getElementById('auth-error');
-    errEl.classList.add('hidden');
-    const usuario = document.getElementById('auth-usuario').value.trim();
-    const password = document.getElementById('auth-password').value;
-    const nombre = document.getElementById('auth-nombre').value.trim();
+      try {
+        const resp = await fetch(pdfUrl, { credentials: 'same-origin' });
+        if (!resp.ok) throw new Error('No se pudo obtener el PDF');
+        const blob = await resp.blob();
+        const file = new File([blob], filename, { type: 'application/pdf' });
 
-    if (!usuario || !password) {
-        errEl.innerText = 'Ingresa tu correo o celular y contraseña.';
-        errEl.classList.remove('hidden');
-        return;
-    }
-
-    try {
-        const ruta = modoActualAuth === 'login' ? '/api/auth/login' : '/api/auth/registro';
-        const res = await fetch(ruta, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ usuario, password, nombre })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-            errEl.innerText = data.error || 'No se pudo completar el acceso';
-            errEl.classList.remove('hidden');
-            return;
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: filename,
+            text: wspText
+          });
+          return;
         }
-        await arrancarApp();
-    } catch (e) {
-        errEl.innerText = 'Error de conexión con el servidor.';
-        errEl.classList.remove('hidden');
+
+        // Respaldo: descarga el PDF automáticamente y abre WhatsApp con el mensaje listo para adjuntar el archivo
+        const tempUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = tempUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(tempUrl), 4000);
+      } catch (e) {
+        const a = document.createElement('a');
+        a.href = pdfUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+
+      const waBase = tel ? `https://wa.me/${tel}` : 'https://wa.me/';
+      window.open(`${waBase}?text=${encodeURIComponent(wspText)}`, '_blank');
     }
-}
 
-async function cerrarSesion() {
-    await fetch('/api/auth/logout', { method: 'POST' });
-    document.getElementById('app-screen').classList.add('hidden');
-    document.getElementById('auth-screen').classList.remove('hidden');
-}
+  </script>
+</body>
+</html>
+"""
 
-function cambiarVista(vista) {
-    ['nueva', 'historial', 'perfil'].forEach(v => {
-        document.getElementById('view-' + v).classList.add('hidden');
-        document.getElementById('tab-' + v).classList.remove('tab-active');
-        document.getElementById('tab-' + v).classList.add('text-slate-500');
-    });
-    document.getElementById('view-' + vista).classList.remove('hidden');
-    document.getElementById('tab-' + vista).classList.add('tab-active');
-    document.getElementById('tab-' + vista).classList.remove('text-slate-500');
-    if (vista === 'historial') cargarCotizaciones();
-}
+APP_TEMPLATE = """
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Servuyec — {{ usuario.nombre_comercial }}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+           background: #f1f5f9; color: #0f172a; padding-bottom: 84px; }
+    .header { background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #ffffff; padding: 18px 16px 20px; }
+    .header-inner { max-width: 680px; margin: 0 auto; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .user-title { margin: 0; font-size: 22px; font-weight: 800; }
+    .plan-sub { margin-top: 4px; font-size: 13px; color: #dbeafe; }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    .pro-btn { border: none; background: #fbbf24; color: #0f172a; font-weight: 800; font-size: 13px;
+               padding: 8px 12px; border-radius: 10px; cursor: pointer; }
+    .logout-btn { text-decoration: none; background: rgba(255,255,255,0.18); color: #fff; font-weight: 700;
+                  font-size: 13px; padding: 8px 12px; border-radius: 10px; }
 
-function agregarItem(desc = '', cant = 1, precio = '') {
-    const div = document.createElement('div');
-    div.className = 'grid grid-cols-12 gap-1.5 items-center item-row';
-    div.innerHTML = `
-        <input type="text" placeholder="Descripción" value="${desc}" class="col-span-6 border border-slate-300 rounded px-2 py-1.5 text-xs item-desc">
-        <input type="number" value="${cant}" min="1" oninput="recalcularTotal()" class="col-span-2 border border-slate-300 rounded px-1.5 py-1.5 text-xs text-center item-cant">
-        <input type="number" placeholder="Valor" value="${precio}" oninput="recalcularTotal()" class="col-span-3 border border-slate-300 rounded px-2 py-1.5 text-xs text-right item-precio">
-        <button type="button" onclick="this.parentElement.remove(); recalcularTotal();" class="col-span-1 text-red-500 font-bold text-sm">×</button>
-    `;
-    document.getElementById('items-container').appendChild(div);
-}
+    .container { max-width: 680px; margin: 0 auto; padding: 14px; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+    .stat-card { background: #ffffff; border-radius: 14px; padding: 12px 10px; box-shadow: 0 2px 8px rgba(15,23,42,0.05); }
+    .stat-label { font-size: 12px; color: #64748b; font-weight: 600; }
+    .stat-val { font-size: 20px; font-weight: 800; margin-top: 4px; }
+    .c-green { color: #16a34a; }
+    .c-amber { color: #d97706; }
+    .c-blue { color: #2563eb; }
 
-function limpiarFormulario() {
-    document.getElementById('cli-nombre').value = '';
-    document.getElementById('cli-tel').value = '';
-    document.getElementById('srv-titulo').value = '';
-    document.getElementById('inp-abono').value = '0';
-    document.getElementById('items-container').innerHTML = '';
-    agregarItem('Mano de obra especializada', 1, 80000);
-    recalcularTotal();
-}
+    .card { background: #ffffff; border-radius: 16px; padding: 18px 16px; margin-bottom: 14px;
+            box-shadow: 0 2px 10px rgba(15,23,42,0.05); }
+    .card h2 { margin: 0 0 14px; font-size: 18px; color: #0f172a; }
+    label { display: block; font-size: 13px; font-weight: 700; color: #334155; margin-top: 12px; margin-bottom: 5px; }
+    input, textarea { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid #cbd5e1;
+                      font-size: 15px; color: #0f172a; background: #ffffff; }
+    input:focus, textarea:focus { outline: none; border-color: #2563eb; }
 
-function recalcularTotal() {
-    let total = 0;
-    document.querySelectorAll('.item-row').forEach(row => {
-        const cant = parseFloat(row.querySelector('.item-cant').value) || 0;
-        const precio = parseFloat(row.querySelector('.item-precio').value) || 0;
+    .items-head { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; margin-bottom: 8px; }
+    .items-title { font-size: 12px; font-weight: 800; letter-spacing: 0.4px; color: #64748b; text-transform: uppercase; }
+    .add-item-btn { border: none; background: #eff6ff; color: #2563eb; font-weight: 700; font-size: 13px;
+                    padding: 7px 12px; border-radius: 9px; cursor: pointer; }
+    .item-row { display: grid; grid-template-columns: 1fr 64px 96px 32px; gap: 6px; align-items: center; margin-bottom: 8px; }
+    .item-row input { margin-top: 0; padding: 9px 10px; font-size: 14px; }
+    .del-btn { border: none; background: #fee2e2; color: #dc2626; font-weight: 800; height: 38px; border-radius: 8px; cursor: pointer; }
+
+    .summary-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px; margin-top: 14px; }
+    .sum-line { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 15px; }
+    .sum-total { font-size: 20px; font-weight: 800; color: #0f172a; }
+    .saldo-val { font-size: 18px; font-weight: 800; color: #ea580c; }
+    .abono-input { width: 130px !important; text-align: right; font-weight: 700; padding: 8px 10px !important; }
+
+    .submit-main { width: 100%; margin-top: 14px; padding: 14px; border: none; border-radius: 12px;
+                   background: #2563eb; color: #ffffff; font-size: 16px; font-weight: 800; cursor: pointer; }
+
+    .msg-ok { background: #dcfce7; color: #166534; padding: 11px 14px; border-radius: 12px; margin-bottom: 12px; font-weight: 600; font-size: 14px; }
+    .msg-warn { background: #fef3c7; color: #92400e; padding: 12px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 14px; line-height: 1.45; }
+
+    .orden-card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px; margin-bottom: 10px; background: #f8fafc; }
+    .orden-top { display: flex; justify-content: space-between; font-weight: 800; font-size: 15px; }
+    .orden-meta { font-size: 13px; color: #475569; margin-top: 4px; }
+    .orden-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .mini-btn { text-decoration: none; border: none; padding: 8px 12px; border-radius: 9px; font-size: 13px; font-weight: 700; cursor: pointer; }
+    .b-pdf { background: #fef08a; color: #0f172a; }
+    .b-wsp { background: #16a34a; color: #ffffff; }
+    .b-pay { background: #dbeafe; color: #1d4ed8; }
+    .b-cancel { background: #fee2e2; color: #b91c1c; }
+    .estado-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 800; margin-left: 6px; }
+    .st-pendiente { background: #fef3c7; color: #92400e; }
+    .st-pagada { background: #dcfce7; color: #166534; }
+    .st-cancelada { background: #fee2e2; color: #991b1b; }
+
+    .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: #ffffff; border-top: 1px solid #e2e8f0;
+                  display: grid; grid-template-columns: repeat(3, 1fr); z-index: 20; }
+    .nav-item { border: none; background: transparent; padding: 10px 6px; font-size: 13px; font-weight: 700;
+                color: #64748b; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+    .nav-item.active { color: #2563eb; border-top: 3px solid #2563eb; }
+
+    .modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,0.55); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+    .modal-bg.show { display: flex; }
+    .modal-box { width: 100%; max-width: 430px; background: #fff; border-radius: 16px; padding: 20px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="header-inner">
+      <div>
+        <div class="user-title">{{ usuario.nombre_comercial }}</div>
+        <div class="plan-sub">
+          {% if usuario.plan_pro %}
+            Plan PRO Activo
+          {% else %}
+            Plan Gratis ({{ usuario.cotizaciones_restantes }}/{{ free_quota }} libres)
+          {% endif %}
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="pro-btn" onclick="abrirPro()">&#9733; PRO</button>
+        <a href="{{ url_for('logout') }}" class="logout-btn">Salir</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="container">
+    {% if msg %}<div class="msg-ok">{{ msg }}</div>{% endif %}
+    {% if warn %}<div class="msg-warn">{{ warn }}</div>{% endif %}
+
+    <div class="stats">
+      <div class="stat-card">
+        <div class="stat-label">Cobrado Mes</div>
+        <div class="stat-val c-green">{{ fmt_cop(cobrado_mes) }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Por Cobrar</div>
+        <div class="stat-val c-amber">{{ fmt_cop(por_cobrar) }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Órdenes</div>
+        <div class="stat-val c-blue">{{ ordenes|length }}</div>
+      </div>
+    </div>
+
+    <!-- PESTAÑA 1: COTIZAR -->
+    <div id="sec-cotizar" class="card {% if tab != 'cotizar' %}hidden{% endif %}">
+      <h2>Nueva Cotización / Orden</h2>
+      <form method="POST" action="{{ url_for('crear_orden') }}" onsubmit="serializarItems()">
+        <input type="text" name="cliente_nombre" placeholder="Nombre del cliente (Ej: Carlos Pérez)" required>
+        <input type="text" name="cliente_whatsapp" placeholder="WhatsApp del cliente (Ej: 3151234567)" style="margin-top:10px;">
+        <input type="text" name="trabajo" placeholder="Trabajo a realizar (Ej: Mantenimiento Aire Acondicionado)" style="margin-top:10px;" required>
+
+        <div class="items-head">
+          <span class="items-title">MANO DE OBRA Y REPUESTOS</span>
+          <button type="button" class="add-item-btn" onclick="agregarFila()">+ Agregar ítem</button>
+        </div>
+
+        <div id="itemsContainer">
+          <div class="item-row">
+            <input type="text" class="it-desc" placeholder="Descripción del ítem" value="Mano de obra especializada" oninput="recalcular()">
+            <input type="number" class="it-cant" placeholder="Cant" value="1" min="0.1" step="0.1" oninput="recalcular()">
+            <input type="number" class="it-precio" placeholder="Valor" value="80000" min="0" step="100" oninput="recalcular()">
+            <button type="button" class="del-btn" onclick="borrarFila(this)">&times;</button>
+          </div>
+        </div>
+
+        <input type="hidden" name="items_json" id="itemsJsonInput">
+
+        <div class="summary-box">
+          <div class="sum-line">
+            <span>Total Cotización:</span>
+            <span id="totalDisplay" class="sum-total">$80.000</span>
+          </div>
+          <div class="sum-line">
+            <span>Anticipo / Abono ($):</span>
+            <input type="number" name="anticipo" id="anticipoInput" class="abono-input" value="0" min="0" step="100" oninput="recalcular()">
+          </div>
+          <div class="sum-line" style="margin-bottom:0;">
+            <span>Saldo pendiente:</span>
+            <span id="saldoDisplay" class="saldo-val">$80.000</span>
+          </div>
+        </div>
+
+        <button type="submit" class="submit-main">Guardar y Generar PDF</button>
+      </form>
+    </div>
+
+    <!-- PESTAÑA 2: ÓRDENES -->
+    <div id="sec-ordenes" class="card {% if tab != 'ordenes' %}hidden{% endif %}">
+      <h2>Órdenes y Cotizaciones</h2>
+      {% for o in ordenes %}
+        {% set st = (o.estado or 'Pendiente') %}
+        <div class="orden-card">
+          <div class="orden-top">
+            <span>
+              {{ o.numero_orden }} — {{ o.cliente_nombre }}
+              <span class="estado-pill {% if st == 'Pagada' %}st-pagada{% elif st == 'Cancelada' %}st-cancelada{% else %}st-pendiente{% endif %}">{{ st }}</span>
+            </span>
+            <span>{{ fmt_cop(o.total) }}</span>
+          </div>
+          <div class="orden-meta">
+            {{ o.trabajo }} | Anticipo: {{ fmt_cop(o.anticipo) }} | Saldo: <strong>{{ fmt_cop(o.saldo) }}</strong> | {{ o.creado_en }}
+          </div>
+          <div class="orden-btns">
+            <a href="{{ url_for('descargar_pdf', orden_id=o.id) }}" class="mini-btn b-pdf">Descargar PDF</a>
+            {% set wsp_msg = "Hola " ~ o.cliente_nombre ~ ", cotización " ~ o.numero_orden ~ " (" ~ o.trabajo ~ ") por " ~ fmt_cop(o.total) ~ ", saldo pendiente " ~ fmt_cop(o.saldo) ~ ". Consignar a: " ~ (usuario.cuentas_pago or usuario.telefono or "consultar") ~ "." %}
+            {% set tel_clean = (o.cliente_whatsapp or '') | replace(' ', '') | replace('-', '') | replace('+', '') %}
+            <button type="button" class="mini-btn b-wsp"
+              data-pdf-url="{{ url_for('descargar_pdf', orden_id=o.id) }}"
+              data-filename="{{ o.numero_orden }}.pdf"
+              data-wsp-text="{{ wsp_msg | e }}"
+              data-tel="{{ tel_clean }}"
+              onclick="compartirPdfWhatsapp(this)">Enviar por WhatsApp</button>
+            {% if st != 'Pagada' and st != 'Cancelada' %}
+              <form method="POST" action="{{ url_for('marcar_pagada', orden_id=o.id) }}" style="display:inline; margin:0;">
+                <button type="submit" class="mini-btn b-pay">Marcar como pagada</button>
+              </form>
+            {% endif %}
+            {% if st != 'Cancelada' %}
+              <form method="POST" action="{{ url_for('cancelar_orden', orden_id=o.id) }}" style="display:inline; margin:0;" onsubmit="return confirm('¿Cancelar esta cotización?');">
+                <button type="submit" class="mini-btn b-cancel">Cancelar cotización</button>
+              </form>
+            {% endif %}
+          </div>
+        </div>
+      {% else %}
+        <p style="color:#64748b;">Aún no tienes órdenes registradas. Crea una en la pestaña Cotizar.</p>
+      {% endfor %}
+    </div>
+
+    <!-- PESTAÑA 3: MI NEGOCIO -->
+    <div id="sec-negocio" class="card {% if tab != 'negocio' %}hidden{% endif %}">
+      <h2>Datos de tu Negocio (Salen en el PDF)</h2>
+      <form method="POST" action="{{ url_for('guardar_negocio') }}">
+        <label>Nombre comercial o tuyo</label>
+        <input type="text" name="nombre_comercial" value="{{ usuario.nombre_comercial }}" required>
+
+        <label>Teléfono / WhatsApp</label>
+        <input type="text" name="telefono" value="{{ usuario.telefono }}" placeholder="Ej: 3151234567">
+
+        <label>Ciudad</label>
+        <input type="text" name="ciudad" value="{{ usuario.ciudad }}" placeholder="Ej: Cali, Colombia">
+
+        <label>Cuentas para recibir pagos (Nequi / Bancolombia)</label>
+        <input type="text" name="cuentas_pago" value="{{ usuario.cuentas_pago }}" placeholder="Ej: Nequi 3151234567 / Bancolombia ...">
+
+        <label>Nota de garantía o condiciones</label>
+        <textarea name="nota_garantia" rows="3" placeholder="Ej: Garantía de 30 días sobre mano de obra.">{{ usuario.nota_garantia }}</textarea>
+
+        <button type="submit" class="submit-main">Guardar Datos del Negocio</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL CONSIGNACIÓN PARA COTIZACIONES LIBRES / PRO -->
+  <div id="proModal" class="modal-bg" onclick="if(event.target===this) cerrarPro()">
+    <div class="modal-box">
+      <h2 style="margin:0 0 8px;">Cotizaciones Libres / Plan PRO</h2>
+      <p style="font-size:14px; color:#475569; line-height:1.45;">
+        Para habilitar o recargar cotizaciones libres (plan de referencia <strong>{{ fmt_cop(precio_pro) }} COP</strong>), consigna a la cuenta de la aplicación:
+      </p>
+      <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:12px; font-size:14px; color:#1e3a8a;">
+        <strong>Medio:</strong> {{ cobro_app_metodo }}<br>
+        <strong>Cuenta / Llave:</strong> {{ cobro_app_cuenta }}
+      </div>
+      <button type="button" class="submit-main" onclick="cerrarPro()">Entendido</button>
+    </div>
+  </div>
+
+  <nav class="bottom-nav">
+    <button type="button" id="nav-cotizar" class="nav-item {% if tab == 'cotizar' %}active{% endif %}" onclick="irTab('cotizar')">
+      <span>+ Cotizar</span>
+    </button>
+    <button type="button" id="nav-ordenes" class="nav-item {% if tab == 'ordenes' %}active{% endif %}" onclick="irTab('ordenes')">
+      <span>&#128203; Órdenes</span>
+    </button>
+    <button type="button" id="nav-negocio" class="nav-item {% if tab == 'negocio' %}active{% endif %}" onclick="irTab('negocio')">
+      <span>&#9881; Mi Negocio</span>
+    </button>
+  </nav>
+
+  <script>
+    function irTab(t) {
+      ['cotizar', 'ordenes', 'negocio'].forEach(k => {
+        document.getElementById('sec-' + k).classList.toggle('hidden', k !== t);
+        document.getElementById('nav-' + k).classList.toggle('active', k === t);
+      });
+    }
+    function abrirPro() { document.getElementById('proModal').classList.add('show'); }
+    function cerrarPro() { document.getElementById('proModal').classList.remove('show'); }
+
+    function formatoPesos(num) {
+      const n = Math.round(Number(num) || 0);
+      return '$' + n.toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');
+    }
+
+    function agregarFila() {
+      const cont = document.getElementById('itemsContainer');
+      const div = document.createElement('div');
+      div.className = 'item-row';
+      div.innerHTML = `
+        <input type="text" class="it-desc" placeholder="Descripción del ítem" oninput="recalcular()">
+        <input type="number" class="it-cant" placeholder="Cant" value="1" min="0.1" step="0.1" oninput="recalcular()">
+        <input type="number" class="it-precio" placeholder="Valor" value="0" min="0" step="100" oninput="recalcular()">
+        <button type="button" class="del-btn" onclick="borrarFila(this)">&times;</button>
+      `;
+      cont.appendChild(div);
+      recalcular();
+    }
+
+    function borrarFila(btn) {
+      const filas = document.querySelectorAll('#itemsContainer .item-row');
+      if (filas.length > 1) {
+        btn.parentElement.remove();
+        recalcular();
+      }
+    }
+
+    function recalcular() {
+      let total = 0;
+      document.querySelectorAll('#itemsContainer .item-row').forEach(row => {
+        const cant = parseFloat(row.querySelector('.it-cant').value) || 0;
+        const precio = parseFloat(row.querySelector('.it-precio').value) || 0;
         total += cant * precio;
-    });
-    const abono = Math.max(0, parseFloat(document.getElementById('inp-abono').value) || 0);
-    const saldo = Math.max(0, total - abono);
-    document.getElementById('lbl-total').innerText = formatoCOP(total);
-    document.getElementById('lbl-saldo').innerText = formatoCOP(saldo);
-    return { total, abono, saldo };
-}
-
-async function cargarPerfil() {
-    const res = await fetch('/api/perfil');
-    if (res.status === 401) return false;
-    const data = await res.json();
-    perfilActual = data.perfil;
-    estadoCuenta = data.cuenta;
-    llaveBrebActual = estadoCuenta.llave_breb || llaveBrebActual;
-
-    const extraTxt = estadoCuenta.cotizaciones_extra > 0 ? ` + ${estadoCuenta.cotizaciones_extra} extra` : '';
-    document.getElementById('hdr-negocio').innerText = perfilActual.negocio;
-    document.getElementById('hdr-plan').innerText = estadoCuenta.es_pro
-        ? `Plan PRO Activo${estadoCuenta.vence_pro ? ' (hasta ' + estadoCuenta.vence_pro + ')' : ''} ⭐`
-        : `Plan Gratis (Máx. ${estadoCuenta.free_limit}/mes${extraTxt})`;
-    document.getElementById('lbl-limite-free').innerText = estadoCuenta.free_limit;
-    document.getElementById('lbl-precio-cop').innerText = `${formatoCOP(estadoCuenta.precio_cop || 25000)} COP`;
-    document.getElementById('lbl-llave-breb').innerText = `Consigna a Nequi: ${llaveBrebActual}`;
-
-    document.getElementById('prf-negocio').value = perfilActual.negocio;
-    document.getElementById('prf-telefono').value = perfilActual.telefono;
-    document.getElementById('prf-ciudad').value = perfilActual.ciudad;
-    document.getElementById('prf-pago').value = perfilActual.datos_pago;
-    document.getElementById('prf-garantia').value = perfilActual.garantia;
-    return true;
-}
-
-async function guardarPerfil() {
-    const payload = {
-        negocio: document.getElementById('prf-negocio').value,
-        telefono: document.getElementById('prf-telefono').value,
-        ciudad: document.getElementById('prf-ciudad').value,
-        datos_pago: document.getElementById('prf-pago').value,
-        garantia: document.getElementById('prf-garantia').value
-    };
-    const res = await fetch('/api/perfil', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    });
-    if (res.ok) {
-        await cargarPerfil();
-        alert('Datos de tu negocio guardados.');
-    }
-}
-
-async function guardarYGenerar() {
-    const cliente_nombre = document.getElementById('cli-nombre').value.trim();
-    const cliente_tel = document.getElementById('cli-tel').value.trim();
-    const servicio_titulo = document.getElementById('srv-titulo').value.trim();
-    if (!cliente_nombre || !servicio_titulo) return alert('Ingresa nombre del cliente y trabajo a realizar.');
-
-    const items = [];
-    document.querySelectorAll('.item-row').forEach(row => {
-        const desc = row.querySelector('.item-desc').value.trim();
-        const cant = parseFloat(row.querySelector('.item-cant').value) || 1;
-        const precio = parseFloat(row.querySelector('.item-precio').value) || 0;
-        if (desc) items.push({ desc, cant, precio });
-    });
-    if (items.length === 0) return alert('Agrega al menos un ítem.');
-
-    const { total, abono } = recalcularTotal();
-    const res = await fetch('/api/cotizaciones', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cliente_nombre, cliente_tel, servicio_titulo, items, total, abono })
-    });
-    const data = await res.json();
-    if (!res.ok) {
-        if (data.limite) abrirModalPro();
-        else alert(data.error || 'Error al guardar orden');
-        return;
+      });
+      const anticipo = parseFloat(document.getElementById('anticipoInput').value) || 0;
+      const saldo = Math.max(0, total - anticipo);
+      document.getElementById('totalDisplay').textContent = formatoPesos(total);
+      document.getElementById('saldoDisplay').textContent = formatoPesos(saldo);
     }
 
-    await generarPDF(data.cotizacion);
-    await cargarPerfil();
-    await cargarCotizaciones();
-    limpiarFormulario();
-}
-
-async function generarPDF(cot) {
-    document.getElementById('pdf-negocio').innerText = perfilActual.negocio;
-    document.getElementById('pdf-ciudad').innerText = perfilActual.ciudad;
-    document.getElementById('pdf-tel').innerText = perfilActual.telefono ? 'Tel / WhatsApp: ' + perfilActual.telefono : '';
-    document.getElementById('pdf-numero').innerText = cot.numero;
-    document.getElementById('pdf-fecha').innerText = cot.fecha;
-    document.getElementById('pdf-cli-nombre').innerText = cot.cliente_nombre;
-    document.getElementById('pdf-cli-tel').innerText = cot.cliente_tel ? 'Tel: ' + cot.cliente_tel : '';
-    document.getElementById('pdf-servicio').innerText = 'Trabajo: ' + cot.servicio_titulo;
-
-    const tbody = document.getElementById('pdf-tabla-items');
-    tbody.innerHTML = '';
-    const items = typeof cot.items_json === 'string' ? JSON.parse(cot.items_json) : (cot.items || []);
-    items.forEach(it => {
-        tbody.innerHTML += `
-            <tr>
-                <td class="p-2">${it.desc}</td>
-                <td class="p-2 text-center">${it.cant}</td>
-                <td class="p-2 text-right">${formatoCOP(it.precio)}</td>
-                <td class="p-2 text-right font-semibold">${formatoCOP(it.cant * it.precio)}</td>
-            </tr>
-        `;
-    });
-
-    const saldo = Math.max(0, cot.total - cot.abono);
-    document.getElementById('pdf-total').innerText = formatoCOP(cot.total);
-    document.getElementById('pdf-abono').innerText = formatoCOP(cot.abono);
-    document.getElementById('pdf-saldo').innerText = formatoCOP(saldo);
-    document.getElementById('pdf-pago').innerText = perfilActual.datos_pago;
-    document.getElementById('pdf-garantia').innerText = perfilActual.garantia;
-    document.getElementById('pdf-watermark').style.display = estadoCuenta.es_pro ? 'none' : 'block';
-
-    const nombreArchivo = `${cot.numero}_${(cot.cliente_nombre || 'Cliente').replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
-    const msgTexto = `Hola ${cot.cliente_nombre}, te envío la cotización *${cot.numero}* por *${cot.servicio_titulo}*. Total: *${formatoCOP(cot.total)}* | Abono: *${formatoCOP(cot.abono)}* | Saldo pendiente: *${formatoCOP(saldo)}*. Pago: ${perfilActual.datos_pago}`;
-
-    const wrapper = document.getElementById('pdf-wrapper');
-    wrapper.classList.remove('hidden');
-    const element = document.getElementById('pdf-content');
-
-    let blob;
-    try {
-        const pdf = await html2pdf().set({
-            margin: 8,
-            filename: nombreArchivo,
-            html2canvas: { scale: 1.5, useCORS: true },
-            jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
-        }).from(element).toPdf().get('pdf');
-        blob = pdf.output('blob');
-    } finally {
-        wrapper.classList.add('hidden');
-    }
-
-    const archivoPdf = new File([blob], nombreArchivo, { type: 'application/pdf' });
-
-    if (typeof navigator.share === 'function') {
-        try {
-            if (!navigator.canShare || navigator.canShare({ files: [archivoPdf] })) {
-                await navigator.share({
-                    title: nombreArchivo,
-                    text: msgTexto,
-                    files: [archivoPdf]
-                });
-                return;
-            }
-        } catch (err) {
-            if (err && err.name === 'AbortError') return;
+    function serializarItems() {
+      const lista = [];
+      document.querySelectorAll('#itemsContainer .item-row').forEach(row => {
+        const desc = (row.querySelector('.it-desc').value || '').trim();
+        const cant = parseFloat(row.querySelector('.it-cant').value) || 0;
+        const precio = parseFloat(row.querySelector('.it-precio').value) || 0;
+        if (desc || precio > 0) {
+          lista.push({ descripcion: desc || 'Ítem', cantidad: cant, precio: precio, subtotal: cant * precio });
         }
+      });
+      document.getElementById('itemsJsonInput').value = JSON.stringify(lista);
     }
 
-    const urlDescarga = URL.createObjectURL(blob);
-    const enlace = document.createElement('a');
-    enlace.href = urlDescarga;
-    enlace.download = nombreArchivo;
-    document.body.appendChild(enlace);
-    enlace.click();
-    enlace.remove();
-    setTimeout(() => URL.revokeObjectURL(urlDescarga), 4000);
-    alert(`Tu navegador no permitió compartir el archivo directo; se descargó "${nombreArchivo}". Ábrelo o compártelo a WhatsApp desde Descargas.`);
-}
-
-async function cargarCotizaciones() {
-    const res = await fetch('/api/cotizaciones');
-    if (res.status === 401) return;
-    const data = await res.json();
-    document.getElementById('stat-cobrado').innerText = formatoCOP(data.stats.cobrado);
-    document.getElementById('stat-pendiente').innerText = formatoCOP(data.stats.pendiente);
-    document.getElementById('stat-total').innerText = data.stats.total;
-
-    const filtro = document.getElementById('filtro-estado').value;
-    const cont = document.getElementById('lista-cotizaciones');
-    cont.innerHTML = '';
-
-    const filtradas = data.lista.filter(c => filtro === 'TODOS' || c.estado === filtro);
-    if (filtradas.length === 0) {
-        cont.innerHTML = '<div class="bg-white p-4 rounded-xl text-center text-xs text-slate-500 border">No hay órdenes en este estado.</div>';
-        return;
-    }
-
-    filtradas.forEach(c => {
-        const saldo = Math.max(0, c.total - c.abono);
-        const badgeColor = c.estado === 'Pagada'
-            ? 'bg-emerald-100 text-emerald-800'
-            : (c.estado === 'Abonada' ? 'bg-blue-100 text-blue-800' : 'bg-amber-100 text-amber-800');
-        const cotJson = encodeURIComponent(JSON.stringify(c));
-        cont.innerHTML += `
-            <div class="bg-white p-3.5 rounded-xl shadow-sm border border-slate-200 space-y-2">
-                <div class="flex justify-between items-start gap-2">
-                    <div>
-                        <span class="text-[11px] font-bold text-slate-400">${c.numero} • ${c.fecha}</span>
-                        <h3 class="font-bold text-sm text-slate-900">${c.cliente_nombre}</h3>
-                        <p class="text-xs text-slate-600">${c.servicio_titulo}</p>
-                    </div>
-                    <span class="text-[11px] font-bold px-2 py-0.5 rounded-full ${badgeColor}">${c.estado}</span>
-                </div>
-                <div class="flex justify-between text-xs pt-2 border-t border-slate-100">
-                    <span>Total: <strong>${formatoCOP(c.total)}</strong></span>
-                    <span>Abono: <strong>${formatoCOP(c.abono)}</strong></span>
-                    <span class="text-amber-700">Saldo: <strong>${formatoCOP(saldo)}</strong></span>
-                </div>
-                <div class="flex gap-2 pt-1">
-                    <button type="button" onclick="generarPDF(JSON.parse(decodeURIComponent('${cotJson}')))" class="flex-1 bg-slate-100 text-slate-800 font-semibold py-1.5 rounded-lg text-xs">📄 Enviar PDF</button>
-                    ${saldo > 0 ? `<button type="button" onclick="registrarAbono(${c.id}, ${saldo})" class="flex-1 bg-blue-600 text-white font-semibold py-1.5 rounded-lg text-xs">💵 Abonar</button>` : ''}
-                    ${c.estado !== 'Pagada' ? `<button type="button" onclick="marcarPagada(${c.id})" class="flex-1 bg-emerald-600 text-white font-semibold py-1.5 rounded-lg text-xs">✅ Pagada</button>` : ''}
-                </div>
-            </div>
-        `;
-    });
-}
-
-async function registrarAbono(id, saldoActual) {
-    const entrada = prompt(`Saldo pendiente: ${formatoCOP(saldoActual)}. ¿Cuánto abona el cliente hoy?`, String(Math.round(saldoActual)));
-    if (entrada === null) return;
-    const monto = parseFloat(entrada);
-    if (isNaN(monto) || monto <= 0) return alert('Ingresa un monto válido mayor a 0.');
-    const res = await fetch(`/api/cotizaciones/${id}/abonar`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ monto })
-    });
-    if (res.ok) cargarCotizaciones();
-}
-
-async function marcarPagada(id) {
-    const res = await fetch(`/api/cotizaciones/${id}/pagar`, { method: 'POST' });
-    if (res.ok) cargarCotizaciones();
-}
-
-async function copiarLlaveBreB() {
-    let copiado = false;
-    try {
-        if (navigator.clipboard && window.isSecureContext) {
-            await navigator.clipboard.writeText(llaveBrebActual);
-            copiado = true;
-        }
-    } catch (e) {}
-
-    if (!copiado) {
-        try {
-            const ta = document.createElement("textarea");
-            ta.value = llaveBrebActual;
-            ta.setAttribute("readonly", "");
-            ta.style.position = "fixed";
-            ta.style.opacity = "0";
-            document.body.appendChild(ta);
-            ta.select();
-            ta.setSelectionRange(0, 99999);
-            copiado = document.execCommand("copy");
-            ta.remove();
-        } catch (e) {}
-    }
-
-    const btn = document.getElementById("btn-copiar-llave");
-    if (btn) {
-        btn.innerText = `✅ ¡Llave ${llaveBrebActual} copiada!`;
-        setTimeout(() => {
-            btn.innerText = "📋 Copiar llave Bre-B";
-        }, 3500);
-    }
-    alert(`Llave ${llaveBrebActual} copiada. Realiza el pago y sube aquí el comprobante.`);
-}
-
-async function subirComprobante() {
-    const inp = document.getElementById('inp-comprobante');
-    const box = document.getElementById('estado-comprobante');
-    if (!inp.files || !inp.files[0]) {
-        return alert('Selecciona primero la captura o PDF de tu comprobante.');
-    }
-    const fd = new FormData();
-    fd.append('comprobante', inp.files[0]);
-
-    const res = await fetch('/api/comprobantes', {
-        method: 'POST',
-        body: fd
-    });
-    const data = await res.json();
-    box.classList.remove('hidden');
-    if (!res.ok) {
-        box.innerText = data.error || 'No se pudo subir el comprobante.';
-        return;
-    }
-    inp.value = '';
-    box.innerHTML = `Comprobante <strong>#${data.comprobante.id}</strong> enviado. Queda en revisión hasta verificar el pago; al aprobarse se liberará tu código de cotizaciones.`;
-}
-
-async function consultarComprobantes() {
-    const res = await fetch('/api/comprobantes');
-    if (!res.ok) return;
-    const data = await res.json();
-    const box = document.getElementById('estado-comprobante');
-    if (!data.lista || data.lista.length === 0) return;
-    const ult = data.lista[0];
-    box.classList.remove('hidden');
-    if (ult.estado === 'Aprobado') {
-        box.innerHTML = `✅ Comprobante <strong>#${ult.id}</strong> aprobado. Tu código de cotizaciones es: <strong>${ult.codigo_liberado}</strong>.`;
-        const inpCod = document.getElementById('codigo-activacion');
-        if (inpCod && !inpCod.value) inpCod.value = ult.codigo_liberado;
-    } else if (ult.estado === 'Rechazado') {
-        box.innerHTML = `❌ Comprobante <strong>#${ult.id}</strong> rechazado. Verifica el pago y sube un comprobante válido.`;
-    } else {
-        box.innerHTML = `⏳ Comprobante <strong>#${ult.id}</strong> (${ult.estado}). Esperando verificación de pago para liberar código.`;
-    }
-}
-
-function abrirModalPro() {
-    document.getElementById('modal-pro').classList.remove('hidden');
-    document.getElementById('modal-pro').classList.add('flex');
-    consultarComprobantes();
-}
-
-function cerrarModalPro() {
-    document.getElementById('modal-pro').classList.add('hidden');
-    document.getElementById('modal-pro').classList.remove('flex');
-}
-
-async function activarCodigo() {
-    const codigo = document.getElementById('codigo-activacion').value.trim();
-    const res = await fetch('/api/activar', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ codigo })
-    });
-    const dAct = await res.json().catch(() => ({}));
-    if (res.ok) {
-        document.getElementById('codigo-activacion').value = '';
-        cerrarModalPro();
-        await cargarPerfil();
-        if (dAct.tipo === 'cotizaciones') {
-            alert(`¡Listo! Se agregaron +${dAct.agregadas} cotizaciones a tu cuenta.`);
-        } else {
-            alert('¡Plan PRO activado por 30 días en tu cuenta!');
-        }
-    } else {
-        alert(dAct.error || 'Código inválido o comprobante aún no aprobado.');
-    }
-}
-
-async function arrancarApp() {
-    const ok = await cargarPerfil();
-    if (!ok) {
-        document.getElementById('app-screen').classList.add('hidden');
-        document.getElementById('auth-screen').classList.remove('hidden');
-        return;
-    }
-    document.getElementById('auth-screen').classList.add('hidden');
-    document.getElementById('app-screen').classList.remove('hidden');
-    if (document.getElementById('items-container').children.length === 0) {
-        agregarItem('Mano de obra especializada', 1, 80000);
-        recalcularTotal();
-    }
-    await cargarCotizaciones();
-}
-
-window.onload = async () => {
-    if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js').catch(() => {});
-    }
-    await arrancarApp();
-};
-</script>
-</body>
-</html>
-"""
-
-HTML_ADMIN = """
-<!DOCTYPE html>
-<html lang="es">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Servuyec - Panel de Cobros y Aprobaciones</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-100 text-slate-800 p-4 space-y-4">
-    <div class="max-w-3xl mx-auto space-y-4">
-        <div class="bg-white p-4 rounded-2xl shadow border space-y-2">
-            <h1 class="text-xl font-extrabold text-blue-800">Panel de Control Comercial - Servuyec</h1>
-            <p class="text-xs text-slate-500">Llave Bre-B: <strong>@NEQUIOSC90242</strong> • Suscripción base: <strong>$25.000 COP</strong></p>
-            <div class="flex gap-2 pt-1">
-                <input type="password" id="adm-key" placeholder="Ingresa tu ADMIN_KEY" class="border rounded-lg px-3 py-2 text-xs flex-1">
-                <button type="button" onclick="cargarPanel()" class="bg-blue-700 text-white font-bold px-4 py-2 rounded-lg text-xs">Cargar</button>
-            </div>
-        </div>
-        <div id="adm-contenido" class="space-y-3"></div>
-    </div>
-
-<script>
-function getKey() {
-    const k = document.getElementById('adm-key').value.trim();
-    if (k) sessionStorage.setItem('servuyec_adm_key', k);
-    return k || sessionStorage.getItem('servuyec_adm_key') || '';
-}
-document.getElementById('adm-key').value = sessionStorage.getItem('servuyec_adm_key') || '';
-
-async function cargarPanel() {
-    const key = getKey();
-    const res = await fetch('/api/admin/resumen', { headers: { 'X-Admin-Key': key } });
-    const data = await res.json();
-    if (!res.ok) return alert(data.error || 'Clave inválida');
-
-    const cont = document.getElementById('adm-contenido');
-    let html = `<div class="bg-white p-4 rounded-2xl shadow border grid grid-cols-3 gap-2 text-center">
-        <div><p class="text-[11px] text-slate-500">Usuarios</p><p class="text-lg font-extrabold">${data.usuarios.length}</p></div>
-        <div><p class="text-[11px] text-slate-500">Comprobantes</p><p class="text-lg font-extrabold text-blue-700">${data.comprobantes.length}</p></div>
-        <div><p class="text-[11px] text-slate-500">Pendientes</p><p class="text-lg font-extrabold text-amber-600">${data.comprobantes.filter(x => x.estado === 'Pendiente').length}</p></div>
-    </div>`;
-
-    html += `<div class="bg-white p-4 rounded-2xl shadow border space-y-2"><h2 class="font-bold text-sm">Comprobantes subidos</h2>`;
-    if (data.comprobantes.length === 0) html += `<p class="text-xs text-slate-500">Sin comprobantes aún.</p>`;
-    data.comprobantes.forEach(c => {
-        const esImg = /\.(jpg|jpeg|png|webp)$/i.test(c.archivo_nombre);
-        html += `<div class="border rounded-xl p-3 space-y-2 text-xs bg-slate-50">
-            <div class="flex justify-between font-bold">
-                <span>#${c.id} • ${c.usuario_login} (${c.nombre_usuario})</span>
-                <span>${c.estado}</span>
-            </div>
-            <p class="text-slate-600">Fecha: ${c.creado_en} • Código: <strong>${c.codigo_liberado}</strong></p>
-            ${esImg ? `<img src="/api/admin/comprobante-archivo/${encodeURIComponent(c.archivo_nombre)}?admin_key=${encodeURIComponent(key)}" class="max-h-56 rounded border">` : `<a href="/api/admin/comprobante-archivo/${encodeURIComponent(c.archivo_nombre)}?admin_key=${encodeURIComponent(key)}" target="_blank" class="text-blue-700 underline">Ver archivo ${c.archivo_nombre}</a>`}
-            <div class="flex gap-2 pt-1">
-                <button type="button" onclick="aprobarComp(${c.id}, 5)" class="bg-emerald-600 text-white font-bold px-3 py-1.5 rounded-lg">Aprobar (+5 cotizaciones)</button>
-                <button type="button" onclick="rechazarComp(${c.id})" class="bg-red-600 text-white font-bold px-3 py-1.5 rounded-lg">Rechazar</button>
-            </div>
-        </div>`;
-    });
-    html += `</div>`;
-
-    html += `<div class="bg-white p-4 rounded-2xl shadow border space-y-2"><h2 class="font-bold text-sm">Cuentas registradas</h2>`;
-    data.usuarios.forEach(u => {
-        html += `<div class="border rounded-xl p-2.5 flex justify-between items-center text-xs gap-2">
-            <div>
-                <p class="font-bold">${u.nombre} (${u.usuario_login})</p>
-                <p class="text-slate-500">PRO: ${u.es_pro ? 'Sí (' + u.vence_pro + ')' : 'No'} • Extra: ${u.cotizaciones_extra || 0}</p>
-            </div>
-            <button type="button" onclick="activarProUsuario('${u.usuario_login}')" class="bg-amber-400 text-slate-900 font-extrabold px-3 py-1.5 rounded-lg">Activar PRO 30d</button>
-        </div>`;
-    });
-    html += `</div>`;
-    cont.innerHTML = html;
-}
-
-async function aprobarComp(id, cotizaciones) {
-    const res = await fetch('/api/admin/aprobar-comprobante', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ admin_key: getKey(), comprobante_id: id, cotizaciones })
-    });
-    const d = await res.json();
-    alert(res.ok ? `Aprobado. Código liberado: ${d.codigo_liberado}` : (d.error || 'Error'));
-    cargarPanel();
-}
-
-async function rechazarComp(id) {
-    const res = await fetch('/api/admin/rechazar-comprobante', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ admin_key: getKey(), comprobante_id: id })
-    });
-    const d = await res.json();
-    alert(res.ok ? 'Comprobante marcado como Rechazado.' : (d.error || 'Error'));
-    cargarPanel();
-}
-
-async function activarProUsuario(usuario) {
-    const res = await fetch('/api/admin/activar-usuario', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ admin_key: getKey(), usuario, dias: 30 })
-    });
-    const d = await res.json();
-    alert(res.ok ? `PRO activado para ${usuario} hasta ${d.vence_pro}` : (d.error || 'Error'));
-    cargarPanel();
-}
-</script>
+    recalcular();
+  </script>
 </body>
 </html>
 """
 
 
-@app.route("/")
+@app.route("/", methods=["GET"])
 def index():
-    return render_template_string(HTML_APP)
+    if "usuario_id" not in session:
+        return redirect(url_for("auth"))
+    usuario = get_usuario()
+    if not usuario:
+        session.clear()
+        return redirect(url_for("auth"))
 
+    conn = get_conn()
+    ordenes = [
+        dict(r) for r in conn.execute(
+            "SELECT * FROM ordenes WHERE usuario_id = ? ORDER BY id DESC;",
+            (usuario["id"],)
+        ).fetchall()
+    ]
+    conn.close()
 
-@app.route("/admin")
-def panel_admin_vista():
-    return render_template_string(HTML_ADMIN)
-
-
-@app.route("/api/auth/registro", methods=["POST"])
-def api_registro():
-    d = request.json or {}
-    usuario_login = (d.get("usuario") or "").strip().lower()
-    password = d.get("password") or ""
-    nombre = (d.get("nombre") or "").strip() or usuario_login
-    if not usuario_login or len(password) < 4:
-        return jsonify({"error": "Ingresa correo/celular y una contraseña de al menos 4 caracteres."}), 400
-
-    conn = get_db()
-    existe = conn.execute("SELECT id FROM usuarios WHERE usuario_login=?", (usuario_login,)).fetchone()
-    if existe:
-        conn.close()
-        return jsonify({"error": "Ese correo o celular ya tiene una cuenta registrada."}), 409
-
-    pw_hash = generate_password_hash(password)
-    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cur = conn.execute(
-        "INSERT INTO usuarios (nombre, usuario_login, password_hash, creado_en) VALUES (?, ?, ?, ?)",
-        (nombre, usuario_login, pw_hash, ahora)
+    cobrado_mes = sum(
+        float(o.get("total") or 0) if (o.get("estado") == "Pagada")
+        else (0.0 if o.get("estado") == "Cancelada" else float(o.get("anticipo") or 0))
+        for o in ordenes
     )
-    uid = cur.lastrowid
-    conn.execute("INSERT INTO perfiles (usuario_id, negocio) VALUES (?, ?)", (uid, nombre))
-    conn.commit()
+    por_cobrar = sum(
+        0.0 if (o.get("estado") in ("Pagada", "Cancelada")) else float(o.get("saldo") or 0)
+        for o in ordenes
+    )
+
+    msg = session.pop("msg", None)
+    warn = session.pop("warn", None)
+    tab = session.pop("tab", "cotizar")
+
+    return render_template_string(
+        APP_TEMPLATE,
+        usuario=usuario,
+        ordenes=ordenes,
+        cobrado_mes=cobrado_mes,
+        por_cobrar=por_cobrar,
+        msg=msg,
+        warn=warn,
+        tab=tab,
+        fmt_cop=fmt_cop,
+        free_quota=FREE_QUOTA,
+        precio_pro=PRECIO_PRO_COP,
+        cobro_app_metodo=COBRO_APP_METODO,
+        cobro_app_cuenta=COBRO_APP_CUENTA,
+    )
+
+
+@app.route("/auth", methods=["GET"])
+def auth():
+    if "usuario_id" in session and get_usuario():
+        return redirect(url_for("index"))
+    return render_template_string(AUTH_TEMPLATE, modo="login", error=None, free_quota=FREE_QUOTA)
+
+
+@app.route("/registro", methods=["POST"])
+def registro():
+    acceso = (request.form.get("acceso") or "").strip().lower()
+    password = request.form.get("password") or ""
+    nombre_comercial = (request.form.get("nombre_comercial") or "Mi Negocio").strip()
+    telefono = (request.form.get("telefono") or "").strip()
+    ciudad = (request.form.get("ciudad") or "Cali, Colombia").strip()
+    cuentas_pago = (request.form.get("cuentas_pago") or "").strip()
+
+    if not acceso or len(password) < 4:
+        return render_template_string(
+            AUTH_TEMPLATE, modo="registro",
+            error="Ingresa un correo o celular y una contraseña de mínimo 4 caracteres.",
+            free_quota=FREE_QUOTA
+        )
+
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO usuarios (
+                acceso, password_hash, nombre_comercial, telefono, ciudad,
+                cuentas_pago, cotizaciones_restantes, plan_pro, creado_en, actualizado_en
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?);
+        """, (
+            acceso, generate_password_hash(password), nombre_comercial,
+            telefono, ciudad, cuentas_pago, FREE_QUOTA, ahora, ahora
+        ))
+        conn.commit()
+        session["usuario_id"] = cur.lastrowid
+        session["msg"] = "Cuenta creada. Ya puedes configurar tu negocio y crear cotizaciones."
+        session["tab"] = "negocio"
+        conn.close()
+        return redirect(url_for("index"))
+    except (sqlite3.IntegrityError, Exception):
+        conn.close()
+        return render_template_string(
+            AUTH_TEMPLATE, modo="registro",
+            error="Ese correo o celular ya está registrado.",
+            free_quota=FREE_QUOTA
+        )
+
+
+@app.route("/login", methods=["POST"])
+def login():
+    acceso = (request.form.get("acceso") or "").strip().lower()
+    password = request.form.get("password") or ""
+
+    conn = get_conn()
+    user = conn.execute("SELECT * FROM usuarios WHERE acceso = ?;", (acceso,)).fetchone()
     conn.close()
-    session["usuario_id"] = uid
-    return jsonify({"ok": True})
+
+    if user and check_password_hash(user["password_hash"], password):
+        session["usuario_id"] = user["id"]
+        session["msg"] = "Bienvenido de nuevo."
+        session["tab"] = "cotizar"
+        return redirect(url_for("index"))
+
+    return render_template_string(
+        AUTH_TEMPLATE, modo="login",
+        error="Datos de acceso o contraseña incorrectos.",
+        free_quota=FREE_QUOTA
+    )
 
 
-@app.route("/api/auth/login", methods=["POST"])
-def api_login():
-    d = request.json or {}
-    usuario_login = (d.get("usuario") or "").strip().lower()
-    password = d.get("password") or ""
-    conn = get_db()
-    user = conn.execute("SELECT * FROM usuarios WHERE usuario_login=?", (usuario_login,)).fetchone()
-    conn.close()
-    if not user or not check_password_hash(user["password_hash"], password):
-        return jsonify({"error": "Credenciales incorrectas."}), 401
-    session["usuario_id"] = user["id"]
-    return jsonify({"ok": True})
-
-
-@app.route("/api/auth/logout", methods=["POST"])
-def api_logout():
+@app.route("/logout")
+def logout():
     session.clear()
-    return jsonify({"ok": True})
+    return redirect(url_for("auth"))
 
 
-@app.route("/api/perfil", methods=["GET", "POST"])
-@login_requerido
-def api_perfil():
+@app.route("/negocio", methods=["POST"])
+@login_required
+def guardar_negocio():
     uid = session["usuario_id"]
-    conn = get_db()
-    if request.method == "POST":
-        d = request.json or {}
-        conn.execute(
-            "UPDATE perfiles SET negocio=?, telefono=?, ciudad=?, datos_pago=?, garantia=? WHERE usuario_id=?",
-            (
-                (d.get("negocio") or "Servicios Técnicos Pro").strip(),
-                (d.get("telefono") or "").strip(),
-                (d.get("ciudad") or "").strip(),
-                (d.get("datos_pago") or "").strip(),
-                (d.get("garantia") or "").strip(),
-                uid,
-            ),
-        )
-        conn.commit()
-
-    perfil = conn.execute("SELECT * FROM perfiles WHERE usuario_id=?", (uid,)).fetchone()
-    user = conn.execute("SELECT id, nombre, usuario_login, es_pro, vence_pro, cotizaciones_extra FROM usuarios WHERE id=?", (uid,)).fetchone()
-    conn.close()
-    return jsonify({
-        "perfil": dict(perfil),
-        "cuenta": {
-            "id": user["id"],
-            "nombre": user["nombre"],
-            "usuario_login": user["usuario_login"],
-            "es_pro": usuario_es_pro_activo(user),
-            "vence_pro": user["vence_pro"],
-            "cotizaciones_extra": int(user["cotizaciones_extra"] or 0),
-            "free_limit": FREE_LIMIT_PER_MONTH,
-            "soporte_wa": SOPORTE_WHATSAPP,
-            "llave_breb": LLAVE_BREB_SERVUYEC,
-            "precio_cop": PRECIO_MENSUAL_COP,
-        },
-    })
-
-
-@app.route("/api/cotizaciones", methods=["GET", "POST"])
-@login_requerido
-def api_cotizaciones():
-    uid = session["usuario_id"]
-    conn = get_db()
-    if request.method == "POST":
-        user = conn.execute("SELECT * FROM usuarios WHERE id=?", (uid,)).fetchone()
-        mes_actual = datetime.now().strftime("%Y-%m")
-        count_mes = conn.execute(
-            "SELECT COUNT(*) FROM cotizaciones WHERE usuario_id=? AND fecha LIKE ?",
-            (uid, f"{mes_actual}%"),
-        ).fetchone()[0]
-
-        extra_disp = int(user["cotizaciones_extra"] or 0)
-        limite_efectivo = FREE_LIMIT_PER_MONTH + extra_disp
-        if not usuario_es_pro_activo(user) and count_mes >= limite_efectivo:
-            conn.close()
-            return jsonify({"error": "Límite de cotizaciones alcanzado", "limite": True}), 403
-
-        d = request.json or {}
-        cliente_nombre = (d.get("cliente_nombre") or "").strip()
-        servicio_titulo = (d.get("servicio_titulo") or "").strip()
-        if not cliente_nombre or not servicio_titulo:
-            conn.close()
-            return jsonify({"error": "Faltan datos obligatorios"}), 400
-
-        total_usuario = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE usuario_id=?", (uid,)).fetchone()[0]
-        numero = f"COT-{total_usuario + 1:04d}"
-        fecha = datetime.now().strftime("%Y-%m-%d")
-        total = max(0.0, float(d.get("total") or 0))
-        abono = max(0.0, float(d.get("abono") or 0))
-        estado = "Pagada" if total > 0 and abono >= total else ("Abonada" if abono > 0 else "Pendiente")
-
-        cur = conn.execute(
-            """
-            INSERT INTO cotizaciones (usuario_id, numero, fecha, cliente_nombre, cliente_tel, servicio_titulo, items_json, total, abono, estado)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                uid,
-                numero,
-                fecha,
-                cliente_nombre,
-                (d.get("cliente_tel") or "").strip(),
-                servicio_titulo,
-                json.dumps(d.get("items") or []),
-                total,
-                abono,
-                estado,
-            ),
-        )
-        if not usuario_es_pro_activo(user) and count_mes >= FREE_LIMIT_PER_MONTH and extra_disp > 0:
-            conn.execute(
-                "UPDATE usuarios SET cotizaciones_extra = MAX(0, COALESCE(cotizaciones_extra, 0) - 1) WHERE id=?",
-                (uid,),
-            )
-
-        conn.commit()
-        nueva = conn.execute("SELECT * FROM cotizaciones WHERE id=? AND usuario_id=?", (cur.lastrowid, uid)).fetchone()
-        conn.close()
-        return jsonify({"cotizacion": dict(nueva)})
-
-    rows = conn.execute("SELECT * FROM cotizaciones WHERE usuario_id=? ORDER BY id DESC", (uid,)).fetchall()
-    lista = [dict(r) for r in rows]
-    cobrado = sum(r["total"] if r["estado"] == "Pagada" else r["abono"] for r in lista)
-    pendiente = sum(max(0.0, r["total"] - r["abono"]) for r in lista if r["estado"] != "Pagada")
-    conn.close()
-    return jsonify({"lista": lista, "stats": {"cobrado": cobrado, "pendiente": pendiente, "total": len(lista)}})
-
-
-@app.route("/api/cotizaciones/<int:cid>/abonar", methods=["POST"])
-@login_requerido
-def api_abonar(cid):
-    uid = session["usuario_id"]
-    monto = max(0.0, float((request.json or {}).get("monto") or 0))
-    if monto <= 0:
-        return jsonify({"error": "Monto inválido"}), 400
-    conn = get_db()
-    row = conn.execute("SELECT * FROM cotizaciones WHERE id=? AND usuario_id=?", (cid, uid)).fetchone()
-    if not row:
-        conn.close()
-        return jsonify({"error": "Orden no encontrada"}), 404
-    nuevo_abono = min(float(row["total"]), float(row["abono"]) + monto)
-    nuevo_estado = "Pagada" if nuevo_abono >= float(row["total"]) and float(row["total"]) > 0 else "Abonada"
-    conn.execute("UPDATE cotizaciones SET abono=?, estado=? WHERE id=? AND usuario_id=?", (nuevo_abono, nuevo_estado, cid, uid))
-    conn.commit()
-    conn.close()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/cotizaciones/<int:cid>/pagar", methods=["POST"])
-@login_requerido
-def api_pagar(cid):
-    uid = session["usuario_id"]
-    conn = get_db()
-    cur = conn.execute("UPDATE cotizaciones SET estado='Pagada', abono=total WHERE id=? AND usuario_id=?", (cid, uid))
-    conn.commit()
-    conn.close()
-    if cur.rowcount == 0:
-        return jsonify({"error": "Orden no encontrada"}), 404
-    return jsonify({"ok": True})
-
-
-@app.route("/api/comprobantes", methods=["GET", "POST"])
-@login_requerido
-def api_comprobantes():
-    uid = session["usuario_id"]
-    conn = get_db()
-    if request.method == "POST":
-        archivo = request.files.get("comprobante")
-        if not archivo or not archivo.filename:
-            conn.close()
-            return jsonify({"error": "Debes adjuntar un archivo de comprobante."}), 400
-        ext = os.path.splitext(archivo.filename)[1].lower()
-        if ext not in {".jpg", ".jpeg", ".png", ".webp", ".pdf"}:
-            conn.close()
-            return jsonify({"error": "Formato no permitido. Usa JPG, PNG, WEBP o PDF."}), 400
-        nombre_seguro = f"u{uid}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}{ext}"
-        archivo.save(os.path.join(UPLOAD_DIR, nombre_seguro))
-
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cur = conn.execute(
-            "INSERT INTO comprobantes (usuario_id, archivo_nombre, codigo_liberado, estado, creado_en) VALUES (?, ?, 'PENDIENTE', 'Pendiente', ?)",
-            (uid, nombre_seguro, ahora),
-        )
-        conn.commit()
-        comp = conn.execute("SELECT * FROM comprobantes WHERE id=? AND usuario_id=?", (cur.lastrowid, uid)).fetchone()
-        conn.close()
-        return jsonify({"ok": True, "comprobante": dict(comp)})
-
-    rows = conn.execute("SELECT * FROM comprobantes WHERE usuario_id=? ORDER BY id DESC LIMIT 5", (uid,)).fetchall()
-    conn.close()
-    return jsonify({"lista": [dict(r) for r in rows]})
-
-
-@app.route("/api/activar", methods=["POST"])
-@login_requerido
-def api_activar():
-    uid = session["usuario_id"]
-    codigo = (request.json or {}).get("codigo", "").strip().upper()
-    conn = get_db()
-
-    cod_row = conn.execute(
-        "SELECT * FROM codigos_cotizacion WHERE codigo=? AND usuario_id=?",
-        (codigo, uid),
-    ).fetchone()
-    if cod_row:
-        if cod_row["usado"]:
-            conn.close()
-            return jsonify({"error": "Ese código de cotizaciones ya fue utilizado."}), 400
-        cant_extra = int(cod_row["cantidad"] or DEFAULT_EXTRA_PACK)
-        conn.execute("UPDATE codigos_cotizacion SET usado=1 WHERE codigo=?", (codigo,))
-        conn.execute(
-            "UPDATE usuarios SET cotizaciones_extra = COALESCE(cotizaciones_extra, 0) + ? WHERE id=?",
-            (cant_extra, uid),
-        )
-        conn.commit()
-        total_extra = conn.execute("SELECT cotizaciones_extra FROM usuarios WHERE id=?", (uid,)).fetchone()[0]
-        conn.close()
-        return jsonify({"ok": True, "tipo": "cotizaciones", "agregadas": cant_extra, "cotizaciones_extra": total_extra})
-
-    if DEFAULT_PRO_CODE and codigo == DEFAULT_PRO_CODE.upper():
-        vence = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
-        conn.execute("UPDATE usuarios SET es_pro=1, vence_pro=? WHERE id=?", (vence, uid))
-        conn.commit()
-        conn.close()
-        return jsonify({"ok": True, "tipo": "pro", "vence_pro": vence})
-
-    conn.close()
-    return jsonify({"error": "Código inválido o comprobante aún no aprobado"}), 400
-
-
-@app.route("/api/admin/resumen", methods=["GET"])
-@admin_requerido
-def api_admin_resumen():
-    conn = get_db()
-    usuarios = [dict(r) for r in conn.execute("SELECT id, nombre, usuario_login, es_pro, vence_pro, cotizaciones_extra, creado_en FROM usuarios ORDER BY id DESC").fetchall()]
-    comprobantes = [dict(r) for r in conn.execute("""
-        SELECT c.*, u.usuario_login, u.nombre AS nombre_usuario
-        FROM comprobantes c
-        JOIN usuarios u ON u.id = c.usuario_id
-        ORDER BY c.id DESC
-    """).fetchall()]
-    conn.close()
-    return jsonify({"ok": True, "usuarios": usuarios, "comprobantes": comprobantes})
-
-
-@app.route("/api/admin/comprobante-archivo/<path:filename>", methods=["GET"])
-@admin_requerido
-def api_admin_comprobante_archivo(filename):
-    safe_name = os.path.basename(filename)
-    return send_from_directory(UPLOAD_DIR, safe_name)
-
-
-@app.route("/api/admin/aprobar-comprobante", methods=["POST"])
-@admin_requerido
-def api_admin_aprobar_comprobante():
-    d = request.json or {}
-    comp_id = d.get("comprobante_id")
-    cotizaciones_pack = int(d.get("cotizaciones") or DEFAULT_EXTRA_PACK)
-    conn = get_db()
-    comp = conn.execute("SELECT * FROM comprobantes WHERE id=?", (comp_id,)).fetchone()
-    if not comp:
-        conn.close()
-        return jsonify({"error": "Comprobante no encontrado"}), 404
-    codigo_liberado = comp["codigo_liberado"]
-    if not codigo_liberado or not codigo_liberado.startswith("COTEX-"):
-        codigo_liberado = "COTEX-" + secrets.token_hex(3).upper()
+    nombre_comercial = (request.form.get("nombre_comercial") or "Mi Negocio").strip()
+    telefono = (request.form.get("telefono") or "").strip()
+    ciudad = (request.form.get("ciudad") or "").strip()
+    cuentas_pago = (request.form.get("cuentas_pago") or "").strip()
+    nota_garantia = (request.form.get("nota_garantia") or "").strip()
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        "UPDATE comprobantes SET estado='Aprobado', codigo_liberado=? WHERE id=?",
-        (codigo_liberado, comp_id),
+
+    conn = get_conn()
+    conn.execute("""
+        UPDATE usuarios
+        SET nombre_comercial = ?, telefono = ?, ciudad = ?, cuentas_pago = ?, nota_garantia = ?, actualizado_en = ?
+        WHERE id = ?;
+    """, (nombre_comercial, telefono, ciudad, cuentas_pago, nota_garantia, ahora, uid))
+    conn.commit()
+    conn.close()
+
+    session["msg"] = "Datos del negocio guardados. Saldrán en tus próximos PDFs."
+    session["tab"] = "negocio"
+    return redirect(url_for("index"))
+
+
+@app.route("/ordenes", methods=["POST"])
+@login_required
+def crear_orden():
+    uid = session["usuario_id"]
+    usuario = get_usuario()
+    if not usuario:
+        return redirect(url_for("logout"))
+
+    if not usuario["plan_pro"] and usuario["cotizaciones_restantes"] <= 0:
+        session["warn"] = (
+            f"Agotaste tus {FREE_QUOTA} cotizaciones libres. Para habilitar más, consigna "
+            f"{fmt_cop(PRECIO_PRO_COP)} COP a {COBRO_APP_METODO}: {COBRO_APP_CUENTA}."
+        )
+        session["tab"] = "cotizar"
+        return redirect(url_for("index"))
+
+    cliente_nombre = (request.form.get("cliente_nombre") or "").strip()
+    cliente_whatsapp = (request.form.get("cliente_whatsapp") or "").strip()
+    trabajo = (request.form.get("trabajo") or "").strip()
+    anticipo = float(request.form.get("anticipo") or 0)
+
+    raw_items = request.form.get("items_json") or "[]"
+    try:
+        items = json.loads(raw_items)
+        if not isinstance(items, list):
+            items = []
+    except Exception:
+        items = []
+
+    total = sum((float(i.get("cantidad") or 0)) * (float(i.get("precio") or 0)) for i in items)
+    saldo = max(0.0, total - anticipo)
+
+    ahora = datetime.now()
+    numero_orden = f"ORD-{ahora.strftime('%Y%m%d%H%M%S')}"
+
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO ordenes (
+            usuario_id, numero_orden, cliente_nombre, cliente_whatsapp, trabajo,
+            items_json, total, anticipo, saldo, estado,
+            pago_metodo_snapshot, telefono_snapshot, creado_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendiente', ?, ?, ?);
+    """, (
+        uid, numero_orden, cliente_nombre, cliente_whatsapp, trabajo,
+        json.dumps(items, ensure_ascii=False), total, anticipo, saldo,
+        usuario["cuentas_pago"], usuario["telefono"],
+        ahora.strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    orden_id = cur.lastrowid
+
+    if not usuario["plan_pro"] and usuario["cotizaciones_restantes"] > 0:
+        cur.execute(
+            "UPDATE usuarios SET cotizaciones_restantes = cotizaciones_restantes - 1 WHERE id = ?;",
+            (uid,)
+        )
+
+    conn.commit()
+    conn.close()
+
+    session["msg"] = f"Orden {numero_orden} guardada. Ya puedes descargar su PDF o enviarla por WhatsApp."
+    session["tab"] = "ordenes"
+    return redirect(url_for("descargar_pdf", orden_id=orden_id))
+
+
+@app.route("/orden/<int:orden_id>/pagar", methods=["POST"])
+@login_required
+def marcar_pagada(orden_id):
+    uid = session["usuario_id"]
+    conn = get_conn()
+    orden = conn.execute(
+        "SELECT * FROM ordenes WHERE id = ? AND usuario_id = ?;",
+        (orden_id, uid)
+    ).fetchone()
+    if orden:
+        total = float(orden["total"] or 0)
+        conn.execute(
+            "UPDATE ordenes SET estado = 'Pagada', anticipo = ?, saldo = 0 WHERE id = ? AND usuario_id = ?;",
+            (total, orden_id, uid)
+        )
+        conn.commit()
+        session["msg"] = f"Cotización {orden['numero_orden']} marcada como pagada."
+    conn.close()
+    session["tab"] = "ordenes"
+    return redirect(url_for("index"))
+
+
+@app.route("/orden/<int:orden_id>/cancelar", methods=["POST"])
+@login_required
+def cancelar_orden(orden_id):
+    uid = session["usuario_id"]
+    conn = get_conn()
+    orden = conn.execute(
+        "SELECT * FROM ordenes WHERE id = ? AND usuario_id = ?;",
+        (orden_id, uid)
+    ).fetchone()
+    if orden:
+        conn.execute(
+            "UPDATE ordenes SET estado = 'Cancelada', saldo = 0 WHERE id = ? AND usuario_id = ?;",
+            (orden_id, uid)
+        )
+        conn.commit()
+        session["msg"] = f"Cotización {orden['numero_orden']} cancelada."
+    conn.close()
+    session["tab"] = "ordenes"
+    return redirect(url_for("index"))
+
+
+@app.route("/orden/<int:orden_id>/pdf", methods=["GET"])
+@login_required
+def descargar_pdf(orden_id):
+    uid = session["usuario_id"]
+    conn = get_conn()
+    orden = conn.execute(
+        "SELECT * FROM ordenes WHERE id = ? AND usuario_id = ?;",
+        (orden_id, uid)
+    ).fetchone()
+    user = conn.execute("SELECT * FROM usuarios WHERE id = ?;", (uid,)).fetchone()
+    conn.close()
+
+    if not orden:
+        return "Orden no encontrada", 404
+
+    o = dict(orden)
+    u = dict(user) if user else {}
+
+    empresa = safe_pdf(u.get("nombre_comercial") or "Mi Negocio")
+    telefono = safe_pdf(u.get("telefono") or o.get("telefono_snapshot") or "")
+    ciudad = safe_pdf(u.get("ciudad") or "")
+    cuentas_pago = safe_pdf(u.get("cuentas_pago") or o.get("pago_metodo_snapshot") or "Por confirmar")
+    nota_garantia = safe_pdf(u.get("nota_garantia") or "")
+
+    try:
+        items = json.loads(o.get("items_json") or "[]")
+    except Exception:
+        items = []
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    # Encabezado superior azul vibrante (#1D4ED8) con franja inferior azul oscuro (#1E3A8A)
+    pdf.set_fill_color(29, 78, 216)
+    pdf.set_text_color(255, 255, 255)
+    pdf.rect(0, 0, 210, 38, "F")
+
+    pdf.set_fill_color(30, 58, 138)
+    pdf.rect(0, 36, 210, 2.5, "F")
+
+    pdf.set_xy(12, 7)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(122, 8, safe_pdf(empresa.upper()))
+
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_fill_color(15, 23, 42)
+    pdf.set_draw_color(255, 255, 255)
+    pdf.cell(64, 7.5, safe_pdf(o["numero_orden"]), border=1, align="C", fill=True, ln=True)
+
+    pdf.set_x(12)
+    pdf.set_font("Helvetica", "", 9)
+    sub_hdr = f"Cotizacion / Orden de Servicio  |  Fecha: {o['creado_en']}"
+    if ciudad:
+        sub_hdr += f"  |  {ciudad}"
+    pdf.cell(0, 5.5, safe_pdf(sub_hdr), ln=True)
+
+    if telefono:
+        pdf.set_x(12)
+        pdf.cell(0, 5.5, safe_pdf(f"Telefono / WhatsApp: {telefono}"), ln=True)
+
+    # Bloque Cliente y Trabajo
+    pdf.set_y(44)
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_draw_color(29, 78, 216)
+    pdf.set_line_width(0.45)
+    pdf.set_fill_color(239, 246, 255)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(0, 7.5, "  INFORMACION DEL CLIENTE Y SERVICIO", border=1, fill=True, ln=True)
+    pdf.set_fill_color(255, 255, 255)
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(0, 6.5, safe_pdf(f"  Cliente: {o['cliente_nombre']}"), border="LR", ln=True)
+    if o.get("cliente_whatsapp"):
+        pdf.cell(0, 6.5, safe_pdf(f"  WhatsApp: {o['cliente_whatsapp']}"), border="LR", ln=True)
+    pdf.multi_cell(0, 6.5, safe_pdf(f"  Trabajo a realizar: {o['trabajo']}"), border="LBR")
+
+    # Tabla de ítems con cabecera azul
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(0, 7, "DETALLE DE MANO DE OBRA Y REPUESTOS", ln=True)
+
+    pdf.set_fill_color(29, 78, 216)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.cell(96, 7.5, "  Descripcion", border=1, fill=True)
+    pdf.cell(20, 7.5, "Cant.", border=1, align="C", fill=True)
+    pdf.cell(35, 7.5, "Unitario", border=1, align="R", fill=True)
+    pdf.cell(35, 7.5, "Subtotal", border=1, align="R", fill=True, ln=True)
+
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "", 9)
+    if items:
+        for idx, it in enumerate(items):
+            desc = safe_pdf(it.get("descripcion") or "Item")
+            cant = float(it.get("cantidad") or 0)
+            precio = float(it.get("precio") or 0)
+            sub = cant * precio
+            if idx % 2 == 1:
+                pdf.set_fill_color(239, 246, 255)
+            else:
+                pdf.set_fill_color(255, 255, 255)
+            pdf.cell(96, 7, safe_pdf(f"  {desc[:46]}"), border=1, fill=True)
+            pdf.cell(20, 7, safe_pdf(f"{cant:g}"), border=1, align="C", fill=True)
+            pdf.cell(35, 7, safe_pdf(fmt_cop(precio)), border=1, align="R", fill=True)
+            pdf.cell(35, 7, safe_pdf(fmt_cop(sub)), border=1, align="R", fill=True, ln=True)
+    else:
+        pdf.cell(186, 7, safe_pdf(f"  {o['trabajo']}"), border=1, ln=True)
+
+    # Resumen financiero en barra azul
+    pdf.ln(4)
+    pdf.set_fill_color(29, 78, 216)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(136, 7.5, "  TOTAL COTIZACION", border=1, fill=True)
+    pdf.cell(50, 7.5, safe_pdf(fmt_cop(o["total"])), border=1, align="R", fill=True, ln=True)
+
+    pdf.set_fill_color(248, 250, 252)
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(136, 7, "  Anticipo / Abono recibido", border=1, fill=True)
+    pdf.cell(50, 7, safe_pdf(fmt_cop(o["anticipo"])), border=1, align="R", fill=True, ln=True)
+
+    pdf.set_fill_color(219, 234, 254)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(136, 7.5, "  SALDO PENDIENTE POR PAGAR", border=1, fill=True)
+    pdf.cell(50, 7.5, safe_pdf(fmt_cop(o["saldo"])), border=1, align="R", fill=True, ln=True)
+
+    # Datos para consignar / pago
+    pdf.ln(4)
+    pdf.set_line_width(0.55)
+    pdf.set_fill_color(29, 78, 216)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(0, 7.5, "  DATOS PARA CONSIGNAR / PAGO", border=1, fill=True, ln=True)
+
+    pdf.set_fill_color(239, 246, 255)
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(0, 7, safe_pdf(f"  Cuentas / Nequi / Bancolombia: {cuentas_pago}"), border="LR", fill=True, ln=True)
+    pdf.set_font("Helvetica", "", 10)
+    if telefono:
+        pdf.cell(0, 6.5, safe_pdf(f"  Contacto para enviar comprobante: {telefono}"), border="LBR", fill=True, ln=True)
+    else:
+        pdf.cell(0, 3, "", border="LBR", fill=True, ln=True)
+
+    # Garantía y firma
+    if nota_garantia:
+        pdf.ln(4)
+        pdf.set_line_width(0.35)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(0, 6, "GARANTIA Y CONDICIONES", border="B", ln=True)
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "", 9)
+        pdf.multi_cell(0, 5, safe_pdf(nota_garantia))
+
+    pdf.ln(8)
+    pdf.set_draw_color(15, 23, 42)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(85, 5, "_______________________________", align="C")
+    pdf.cell(16, 5, "")
+    pdf.cell(85, 5, "_______________________________", align="C", ln=True)
+    pdf.cell(85, 5, "Firma / Aceptacion Cliente", align="C")
+    pdf.cell(16, 5, "")
+    pdf.cell(85, 5, safe_pdf(empresa), align="C", ln=True)
+
+    out = pdf.output(dest="S")
+    pdf_bytes = out.encode("latin-1") if isinstance(out, str) else bytes(out)
+
+    return send_file(
+        BytesIO(pdf_bytes),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=f"{o['numero_orden']}.pdf"
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO codigos_cotizacion (codigo, usuario_id, cantidad, usado, creado_en) VALUES (?, ?, ?, 0, ?)",
-        (codigo_liberado, comp["usuario_id"], cotizaciones_pack, ahora),
-    )
-    conn.commit()
-    conn.close()
-    return jsonify({
-        "ok": True,
-        "comprobante_id": comp_id,
-        "codigo_liberado": codigo_liberado,
-        "cotizaciones_pack": cotizaciones_pack,
-    })
-
-
-@app.route("/api/admin/rechazar-comprobante", methods=["POST"])
-@admin_requerido
-def api_admin_rechazar_comprobante():
-    d = request.json or {}
-    comp_id = d.get("comprobante_id")
-    conn = get_db()
-    cur = conn.execute("UPDATE comprobantes SET estado='Rechazado' WHERE id=?", (comp_id,))
-    conn.commit()
-    conn.close()
-    if cur.rowcount == 0:
-        return jsonify({"error": "Comprobante no encontrado"}), 404
-    return jsonify({"ok": True, "comprobante_id": comp_id, "estado": "Rechazado"})
-
-
-@app.route("/api/admin/activar-usuario", methods=["POST"])
-@admin_requerido
-def api_admin_activar():
-    d = request.json or {}
-    usuario_login = (d.get("usuario") or "").strip().lower()
-    dias = int(d.get("dias") or 30)
-    vence = (datetime.now() + timedelta(days=dias)).strftime("%Y-%m-%d")
-    conn = get_db()
-    cur = conn.execute("UPDATE usuarios SET es_pro=1, vence_pro=? WHERE usuario_login=?", (vence, usuario_login))
-    conn.commit()
-    conn.close()
-    if cur.rowcount == 0:
-        return jsonify({"error": "Usuario no encontrado"}), 404
-    return jsonify({"ok": True, "usuario": usuario_login, "vence_pro": vence})
 
 
 if __name__ == "__main__":

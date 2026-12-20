@@ -85,10 +85,10 @@ def get_conn():
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
-
-    cur.execute("""
+    pk = "SERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS usuarios (
-            id SERIAL PRIMARY KEY,
+            id {pk},
             acceso TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             nombre_comercial TEXT NOT NULL DEFAULT 'Mi Negocio',
@@ -98,14 +98,15 @@ def init_db():
             nota_garantia TEXT NOT NULL DEFAULT 'Garantía de 30 días sobre mano de obra.',
             cotizaciones_restantes INTEGER NOT NULL DEFAULT 5,
             plan_pro INTEGER NOT NULL DEFAULT 0,
+            pro_expires_at TEXT,
+            activation_code TEXT,
             creado_en TEXT NOT NULL,
             actualizado_en TEXT NOT NULL
         );
     """)
-
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS ordenes (
-            id SERIAL PRIMARY KEY,
+            id {pk},
             usuario_id INTEGER NOT NULL,
             numero_orden TEXT NOT NULL UNIQUE,
             cliente_nombre TEXT NOT NULL DEFAULT '',
@@ -122,11 +123,8 @@ def init_db():
             FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
         );
     """)
-
     conn.commit()
     conn.close()
-
-
 init_db()
 
 
@@ -145,8 +143,19 @@ def get_usuario():
         return None
     conn = get_conn()
     row = conn.execute("SELECT * FROM usuarios WHERE id = ?;", (uid,)).fetchone()
+    if not row:
+        conn.close()
+        return None
+    u = dict(row)
+    try:
+        from pro_nequi import get_plan_status
+        st = get_plan_status(conn, uid)
+        u["plan_pro"] = 1 if st.get("pro_active") else 0
+        u["pro_expires_at"] = st["expires_at"].strftime("%Y-%m-%d %H:%M UTC") if st.get("expires_at") else None
+    except Exception:
+        pass
     conn.close()
-    return dict(row) if row else None
+    return u
 
 
 def safe_pdf(txt) -> str:
@@ -1059,6 +1068,294 @@ def descargar_pdf(orden_id):
     )
 
 
+# PRO_SERVUYEC_HOOK
+try:
+    from pro_nequi import register_pro_routes, register_pro_api, register_pro_redeem, register_pro_status
+    register_pro_routes(app, get_conn, nequi_number=COBRO_APP_CUENTA)
+    register_pro_api(app, get_conn)
+    register_pro_redeem(app, get_conn)
+    register_pro_status(app, get_conn)
+except Exception as _e_pro:
+    print("Aviso PRO:", _e_pro)
+
+@app.route("/orden/<int:orden_id>/duplicar", methods=["POST"])
+@login_required
+def duplicar_orden(orden_id):
+    uid = session["usuario_id"]
+    usuario = get_usuario()
+    if not usuario:
+        return redirect(url_for("logout"))
+    if not usuario["plan_pro"] and usuario["cotizaciones_restantes"] <= 0:
+        session["warn"] = (
+            f"Agotaste tus {FREE_QUOTA} cotizaciones libres. Sube tu comprobante en PRO para liberar 30 días."
+        )
+        session["tab"] = "cotizar"
+        return redirect(url_for("index"))
+    conn = get_conn()
+    orden = conn.execute("SELECT * FROM ordenes WHERE id = ? AND usuario_id = ?;", (orden_id, uid)).fetchone()
+    if orden:
+        o = dict(orden)
+        ahora = datetime.now()
+        nuevo_num = f"ORD-{ahora.strftime('%Y%m%d%H%M%S')}"
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO ordenes (
+                usuario_id, numero_orden, cliente_nombre, cliente_whatsapp, trabajo,
+                items_json, total, anticipo, saldo, estado,
+                pago_metodo_snapshot, telefono_snapshot, creado_en
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'Pendiente', ?, ?, ?);
+        """, (
+            uid, nuevo_num, o["cliente_nombre"], o["cliente_whatsapp"], o["trabajo"],
+            o["items_json"], o["total"], o["total"],
+            usuario["cuentas_pago"], usuario["telefono"], ahora.strftime("%Y-%m-%d %H:%M:%S")
+        ))
+        if not usuario["plan_pro"] and usuario["cotizaciones_restantes"] > 0:
+            cur.execute("UPDATE usuarios SET cotizaciones_restantes = cotizaciones_restantes - 1 WHERE id = ?;", (uid,))
+        conn.commit()
+        session["msg"] = f"Cotización duplicada como {nuevo_num}."
+    conn.close()
+    session["tab"] = "ordenes"
+    return redirect(url_for("index"))
+
+_PRO_PANEL_HTML = (
+    '<div id="proUploadBox" style="margin-top:12px;padding-top:12px;border-top:1px solid #e2e8f0;text-align:left;">'
+    '<input id="proRefInput" type="text" placeholder="Referencia Nequi (opcional)" style="width:100%;padding:8px;margin-bottom:8px;border:1px solid #cbd5e1;border-radius:8px;">'
+    '<input id="proReceiptInput" type="file" accept="image/jpeg,image/png,image/webp" style="width:100%;margin-bottom:8px;">'
+    '<button id="proUploadBtn" type="button" style="width:100%;padding:10px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-weight:700;">Subir comprobante y activar 30 dias</button>'
+    '<div style="margin-top:8px;display:flex;gap:6px;">'
+    '<input id="proCodeInput" type="text" placeholder="PRO-..." style="flex:1;padding:8px;border:1px solid #cbd5e1;border-radius:8px;">'
+    '<button id="proRedeemBtn" type="button" style="padding:8px 12px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:700;">Activar</button>'
+    '</div>'
+    '<div id="proStatusMsg" style="margin-top:8px;font-size:13px;"></div>'
+    '</div>'
+    '<script>(function(){'
+    'const upBtn=document.getElementById("proUploadBtn");'
+    'const rdBtn=document.getElementById("proRedeemBtn");'
+    'const msg=document.getElementById("proStatusMsg");'
+    'if(upBtn){upBtn.addEventListener("click",async()=>{const f=document.getElementById("proReceiptInput")?.files?.[0];'
+    'if(!f){msg.innerHTML="<span style=color:#b91c1c>Selecciona una imagen.</span>";return;}'
+    'const fd=new FormData();fd.append("receipt",f);fd.append("reference",document.getElementById("proRefInput")?.value||"");'
+    'upBtn.disabled=true;'
+    'const r=await fetch("/api/pro/activate-receipt",{method:"POST",body:fd,credentials:"same-origin"});'
+    'const d=await r.json();upBtn.disabled=false;'
+    'if(d.ok){document.getElementById("proCodeInput").value=d.code||"";msg.innerHTML="<b style=color:#15803d>PRO activo hasta "+d.expires_at+"</b>";setTimeout(()=>location.reload(),900);}'
+    'else{msg.innerHTML="<span style=color:#b91c1c>"+(d.error||"Error")+"</span>";}});}'
+    'if(rdBtn){rdBtn.addEventListener("click",async()=>{const code=(document.getElementById("proCodeInput")?.value||"").trim();'
+    'const r=await fetch("/api/pro/redeem-code",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code}),credentials:"same-origin"});'
+    'const d=await r.json();'
+    'if(d.ok){msg.innerHTML="<b style=color:#15803d>PRO activo hasta "+d.expires_at+"</b>";setTimeout(()=>location.reload(),900);}'
+    'else{msg.innerHTML="<span style=color:#b91c1c>"+(d.error||"Error")+"</span>";}});}'
+    '})();</script>'
+)
+
+@app.after_request
+def _inject_servuyec_pro_ui(response):
+    if response.content_type and "text/html" in response.content_type:
+        body = response.get_data(as_text=True)
+        target = '<button type="button" class="submit-main" onclick="cerrarPro()">Entendido</button>'
+        if 'id="proModal"' in body and 'id="proUploadBtn"' not in body and target in body:
+            body = body.replace(target, _PRO_PANEL_HTML + target, 1)
+            response.set_data(body)
+    return response
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5050))
     app.run(host="0.0.0.0", port=port, debug=False)
+
+try:
+    from pro_nequi import pro_bp, register_pro_routes
+    if "pro_nequi" not in app.blueprints:
+        app.register_blueprint(pro_bp)
+    _db = globals().get("get_db") or globals().get("get_conn")
+    if callable(_db):
+        register_pro_routes(app, _db, nequi_number="TU_NUMERO_NEQUI")
+except Exception as _e:
+    print("Aviso pro_nequi:", _e)
+
+
+
+
+
+
+
+
+# PRO_EVIDENCE_MODAL_HOOK_V2
+try:
+    from pro_nequi import (
+        register_pro_api,
+        register_pro_redeem,
+        register_pro_status,
+        get_plan_status,
+        _resolve_user_id,
+    )
+    _db_fn = globals().get("get_db") or globals().get("get_conn")
+    if callable(_db_fn):
+        register_pro_api(app, _db_fn)
+        register_pro_redeem(app, _db_fn)
+        register_pro_status(app, _db_fn)
+except Exception as _e:
+    print("Aviso pro_api:", _e)
+
+
+def _pro_active_flag():
+    try:
+        _db_fn = globals().get("get_db") or globals().get("get_conn")
+        if callable(_db_fn):
+            conn = _db_fn()
+            try:
+                st = get_plan_status(conn, _resolve_user_id())
+                if st.get("pro_active"):
+                    return True, st.get("expires_at")
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    from flask import session
+    return bool(session.get("pro_active") or session.get("plan") == "pro"), None
+
+
+@app.before_request
+def _pro_sync_session_and_bypass():
+    from flask import session
+    active, exp = _pro_active_flag()
+    if active:
+        session["plan"] = "pro"
+        session["pro_active"] = True
+        session["is_pro"] = True
+        session["quotes_used"] = 0
+        session["free_quotes"] = 999999
+        if exp:
+            session["pro_expires_at"] = exp.strftime("%Y-%m-%d %H:%M UTC")
+    else:
+        session["pro_active"] = False
+        session["is_pro"] = False
+
+
+@app.after_request
+def _inject_pro_evidence_panel(response):
+    if response.content_type and "text/html" in response.content_type:
+        body = response.get_data(as_text=True)
+        active, exp = _pro_active_flag()
+        exp_str = exp.strftime("%Y-%m-%d %H:%M UTC") if exp else "30 días"
+        if active:
+            body = body.replace("Plan Gratis (0/5 libres)", "Plan PRO (30 días activos)")
+            body = body.replace(
+                "Agotaste tus 5 cotizaciones libres. Para habilitar más, consigna $29.900 COP a Nequi Bre-B: @NEQUIOSC90242.",
+                "Plan PRO activo hasta " + exp_str + ": cotizaciones ilimitadas habilitadas."
+            )
+
+        if "Entendido" in body and "proEvidencePanel" not in body:
+            panel = """
+<div id="proEvidencePanel" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid #dbe4f0;text-align:left;">
+  <p style="margin:0 0 8px;font-size:14px;font-weight:600;">Sube tu captura de Nequi (@NEQUIOSC90242)</p>
+  <input id="proRefInput" type="text" placeholder="Referencia (opcional)" style="width:100%;padding:8px;margin-bottom:8px;border:1px solid #cbd5e1;border-radius:8px;">
+  <input id="proReceiptFile" type="file" accept="image/jpeg,image/png,image/webp" style="width:100%;margin-bottom:10px;">
+  <div id="proPreviewWrap" style="display:none;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:10px;padding:6px;background:#f8fafc;text-align:center;">
+    <img id="proPreviewImg" alt="Vista previa recibo Nequi" style="max-width:100%;max-height:320px;object-fit:contain;border-radius:6px;">
+  </div>
+  <button id="proUploadBtn" type="button" style="width:100%;padding:10px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-weight:700;">Subir y liberar 30 días</button>
+  <div style="margin-top:12px;display:flex;gap:8px;">
+    <input id="proCodeBox" type="text" readonly placeholder="Código PRO-..." style="flex:1;padding:10px;border:1px solid #94a3b8;border-radius:8px;font-weight:700;background:#f1f5f9;">
+    <button id="proActivateBtn" type="button" style="padding:10px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:700;">Activar código</button>
+  </div>
+  <div id="proUploadResult" style="margin-top:10px;font-size:13px;"></div>
+</div>
+<script>
+(function(){
+  if (window.__proEvidenceBound) return;
+  window.__proEvidenceBound = true;
+  function unlockUi(msg){
+    document.querySelectorAll('[disabled]').forEach(el => {
+      if (el.closest('form') || (el.textContent || '').toLowerCase().includes('cotiz') || (el.textContent || '').toLowerCase().includes('pdf')) {
+        el.disabled = false;
+      }
+    });
+    const out = document.getElementById('proUploadResult');
+    if (out && msg) out.innerHTML = msg;
+  }
+  function runUpload(file){
+    const ref = document.getElementById('proRefInput')?.value || '';
+    const out = document.getElementById('proUploadResult');
+    const btn = document.getElementById('proUploadBtn');
+    const img = document.getElementById('proPreviewImg');
+    const wrap = document.getElementById('proPreviewWrap');
+    const codeBox = document.getElementById('proCodeBox');
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function(e){ if (img && wrap) { img.src = e.target.result; wrap.style.display = 'block'; } };
+    reader.readAsDataURL(file);
+    const fd = new FormData(); fd.append('receipt', file); fd.append('reference', ref);
+    if (btn) { btn.disabled = true; btn.textContent = 'Validando y liberando...'; }
+    if (out) out.innerHTML = '<span style="color:#334155">Verificando comprobante y activando 30 días...</span>';
+    fetch('/api/pro/activate-receipt', { method: 'POST', body: fd, credentials: 'same-origin' })
+      .then(async r => { const t = await r.text(); try { return JSON.parse(t); } catch { return { ok: false, error: 'HTTP ' + r.status + ': ' + t.slice(0, 140) }; } })
+      .then(d => {
+        if (d.ok) {
+          if (codeBox) codeBox.value = d.code || '';
+          unlockUi('<div style="color:#15803d;font-weight:700">30 días liberados. Clave: ' + d.code + '</div><div style="color:#334155">Vigente hasta: ' + d.expires_at + '</div>');
+          setTimeout(() => location.reload(), 900);
+        } else {
+          if (out) out.innerHTML = '<span style="color:#b91c1c">' + (d.error || 'No se pudo activar.') + '</span>';
+        }
+        if (btn) { btn.disabled = false; btn.textContent = 'Subir y liberar 30 días'; }
+      })
+      .catch(() => {
+        if (out) out.innerHTML = '<span style="color:#b91c1c">Error de red al subir la evidencia.</span>';
+        if (btn) { btn.disabled = false; btn.textContent = 'Subir y liberar 30 días'; }
+      });
+  }
+  document.addEventListener('change', function(ev){
+    if (ev.target && ev.target.id === 'proReceiptFile') {
+      const f = ev.target.files && ev.target.files[0];
+      if (f) runUpload(f);
+    }
+  }, true);
+  document.addEventListener('click', function(ev){
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    if (btn.textContent.trim() === 'Entendido') {
+      const panel = document.getElementById('proEvidencePanel');
+      if (panel) { ev.preventDefault(); ev.stopPropagation(); panel.style.display = 'block'; btn.style.display = 'none'; }
+    }
+    if (btn.id === 'proUploadBtn') {
+      ev.preventDefault();
+      const f = document.getElementById('proReceiptFile')?.files?.[0];
+      const out = document.getElementById('proUploadResult');
+      if (!f) { if (out) out.innerHTML = '<span style="color:#b91c1c">Elige una imagen primero.</span>'; return; }
+      runUpload(f);
+    }
+    if (btn.id === 'proActivateBtn') {
+      ev.preventDefault();
+      const code = (document.getElementById('proCodeBox')?.value || '').trim();
+      const out = document.getElementById('proUploadResult');
+      if (!code) { if (out) out.innerHTML = '<span style="color:#b91c1c">Primero sube el comprobante.</span>'; return; }
+      btn.disabled = true; btn.textContent = 'Verificando...';
+      fetch('/api/pro/redeem-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code }),
+        credentials: 'same-origin'
+      })
+        .then(async r => { const t = await r.text(); try { return JSON.parse(t); } catch { return { ok: false, error: 'HTTP ' + r.status }; } })
+        .then(d => {
+          if (d.ok) {
+            unlockUi('<div style="color:#15803d;font-weight:700">Plan PRO activado hasta: ' + d.expires_at + '. Ya puedes cotizar.</div>');
+            setTimeout(() => location.reload(), 900);
+          } else {
+            if (out) out.innerHTML = '<span style="color:#b91c1c">' + (d.error || 'No se pudo activar.') + '</span>';
+          }
+          btn.disabled = false; btn.textContent = 'Activar código';
+        })
+        .catch(() => {
+          if (out) out.innerHTML = '<span style="color:#b91c1c">Error de red al activar.</span>';
+          btn.disabled = false; btn.textContent = 'Activar código';
+        });
+    }
+  }, true);
+})();
+</script>
+"""
+            if "</body>" in body:
+                body = body.replace("</body>", panel + "</body>", 1)
+        response.set_data(body)
+    return response

@@ -19,6 +19,17 @@ def _is_sqlite(conn):
     return "sqlite" in cls.lower() or hasattr(conn, "row_factory")
 
 
+
+def _safe_rollback(conn):
+    try:
+        raw = getattr(conn, "_raw", None)
+        if raw is not None:
+            raw.rollback()
+        elif hasattr(conn, "rollback"):
+            conn.rollback()
+    except Exception:
+        pass
+
 def _exec(cur, sql, params=(), is_sqlite=False):
     if is_sqlite:
         sql = sql.replace("%s", "?")
@@ -100,11 +111,16 @@ def ensure_pro_schema(conn):
         if "activation_code" not in cols:
             cur.execute("ALTER TABLE usuarios ADD COLUMN activation_code TEXT")
     else:
-        cur.execute("""
-            ALTER TABLE usuarios
-            ADD COLUMN IF NOT EXISTS pro_expires_at TIMESTAMP NULL,
-            ADD COLUMN IF NOT EXISTS activation_code VARCHAR(32) NULL;
-        """)
+        _safe_rollback(conn)
+        for stmt in (
+            "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS pro_expires_at TEXT;",
+            "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS activation_code VARCHAR(32);",
+        ):
+            try:
+                cur.execute(stmt)
+                conn.commit()
+            except Exception:
+                _safe_rollback(conn)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS payment_proofs (
                 id SERIAL PRIMARY KEY,
@@ -309,6 +325,9 @@ def register_pro_api(app, get_db_fn):
         try:
             ok, payload, status_code = _process_receipt_upload(conn, uid, file, ref)
             return jsonify(payload), status_code
+        except Exception as exc:
+            _safe_rollback(conn)
+            return jsonify({"ok": False, "error": f"Error al guardar comprobante: {exc}"}), 500
         finally:
             conn.close()
 

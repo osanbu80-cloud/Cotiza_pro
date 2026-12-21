@@ -1,3 +1,10 @@
+def _close_cur(cur):
+    try:
+        if cur is not None and hasattr(cur, "close"):
+            _close_cur(cur)
+    except Exception:
+        pass
+
 import base64
 import hashlib
 import io
@@ -136,7 +143,7 @@ def ensure_pro_schema(conn):
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_proofs_hash ON payment_proofs(image_sha256)")
     conn.commit()
-    cur.close()
+    _close_cur(cur)
 
 
 def _sync_usuario_pro(conn, uid, active, code, expires_dt):
@@ -162,7 +169,7 @@ def _sync_usuario_pro(conn, uid, active, code, expires_dt):
         conn.commit()
     except Exception:
         pass
-    cur.close()
+    _close_cur(cur)
 
 
 def get_plan_status(conn, user_id):
@@ -201,15 +208,15 @@ def get_plan_status(conn, user_id):
             expires_dt = p_exp
             code = _row_val(pr, 0, "activation_code")
             pro_active = True
-            cur.close()
+            _close_cur(cur)
             _sync_usuario_pro(conn, uid, True, code, expires_dt)
             cur = conn.cursor()
         elif plan_pro_db:
-            cur.close()
+            _close_cur(cur)
             _sync_usuario_pro(conn, uid, False, code, expires_dt)
             cur = conn.cursor()
 
-    cur.close()
+    _close_cur(cur)
     return {
         "pro_active": pro_active,
         "expires_at": expires_dt,
@@ -248,7 +255,7 @@ def _process_receipt_upload(conn, user_id, file, ref):
         dup_code = _row_val(dup, 2, "activation_code") or ("PRO-" + secrets.token_hex(4).upper())
         dup_exp = _parse_dt(_row_val(dup, 3, "expires_at"))
         if dup_uid == uid and dup_exp and now < dup_exp:
-            cur.close()
+            _close_cur(cur)
             _sync_usuario_pro(conn, uid, True, dup_code, dup_exp)
             return True, {
                 "ok": True,
@@ -257,7 +264,7 @@ def _process_receipt_upload(conn, user_id, file, ref):
                 "expires_at": dup_exp.strftime("%Y-%m-%d %H:%M UTC"),
                 "image_data": f"data:{mime};base64,{base64.b64encode(raw).decode('utf-8')}",
             }, 200
-        cur.close()
+        _close_cur(cur)
         return False, {"ok": False, "error": "Comprobante repetido: esta captura ya fue usada."}, 409
 
     st = get_plan_status(conn, uid)
@@ -278,7 +285,7 @@ def _process_receipt_upload(conn, user_id, file, ref):
         is_sq,
     )
     conn.commit()
-    cur.close()
+    _close_cur(cur)
 
     _sync_usuario_pro(conn, uid, True, code, expires)
     return True, {
@@ -347,7 +354,7 @@ def register_pro_redeem(app, get_db_fn):
             cur = conn.cursor()
             _exec(cur, "SELECT expires_at FROM payment_proofs WHERE activation_code = %s ORDER BY id DESC LIMIT 1", (code,), is_sq)
             row = cur.fetchone()
-            cur.close()
+            _close_cur(cur)
             if not row:
                 return jsonify({"ok": False, "error": "Código no encontrado."}), 404
             exp_dt = _parse_dt(_row_val(row, 0, "expires_at"))

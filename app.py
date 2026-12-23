@@ -198,7 +198,7 @@ AUTH_TEMPLATE = """
     .err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; padding: 10px 12px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
     .hidden { display: none; }
   </style>
-</head>
+<link rel="manifest" href="/manifest.json"><link rel="icon" href="/static/icon-192.png"></head>
 <body>
   <div class="box">
     <h1>Servuyec</h1>
@@ -1157,6 +1157,10 @@ def _inject_servuyec_pro_ui(response):
             body = body.replace(target, _PRO_PANEL_HTML + target, 1)
             response.set_data(body)
     return response
+
+@app.route("/manifest.json")
+def pwa_manifest():
+    return app.send_static_file("manifest.json")
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5050))

@@ -1164,9 +1164,108 @@ def pwa_sw():
     resp.headers["Service-Worker-Allowed"] = "/"
     return resp
 
+@app.route("/terminos")
+def terminos_condiciones():
+    html = """<!doctype html><html lang="es"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#1d4ed8">
+    <title>Términos y Condiciones - Servuyec</title>
+    <style>body{font-family:system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 16px;line-height:1.55;color:#111827}h1{color:#1d4ed8}</style>
+    </head><body>
+    <h1>Términos y Condiciones de Uso — Servuyec</h1>
+    <p><strong>Última actualización:</strong> diciembre de 2026.</p>
+    <h2>1. Servicio</h2><p>Servuyec facilita la creación de cotizaciones en PDF, control de saldos y envío de información por WhatsApp. La relación comercial y garantía del trabajo corresponden exclusivamente al usuario y su cliente.</p>
+    <h2>2. Cuentas y Plan PRO</h2><p>El usuario es responsable por el acceso a su cuenta. Las funciones PRO y activaciones están sujetas a verificación y políticas internas.</p>
+    <h2>3. Datos y Privacidad</h2><p>Los datos de clientes y órdenes ingresados se usan para prestar el servicio. El usuario declara contar con autorización para tratar los números y contactos que registra.</p>
+    <h2>4. Disponibilidad</h2><p>El servicio puede presentar interrupciones por mantenimiento o fallas de terceros. Se recomienda mantener copias de seguridad de la información crítica.</p>
+    <h2>5. Contacto</h2><p>Para soporte o solicitudes sobre la cuenta, utiliza los canales oficiales habilitados en la aplicación.</p>
+    </body></html>"""
+    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
+
 @app.route("/manifest.json")
 def pwa_manifest():
     return app.send_static_file("manifest.json")
+
+
+# SERVUYEC_TERMS_PWA_V2
+@app.after_request
+def _inject_terms_and_pwa(response):
+    try:
+        ctype = response.content_type or ""
+        if "text/html" not in ctype or response.status_code != 200:
+            return response
+        body = response.get_data(as_text=True)
+        if "</body>" not in body:
+            return response
+        pwa_head = ""
+        if 'rel="manifest"' not in body and "rel='manifest'" not in body:
+            pwa_head += '<link rel="manifest" href="/manifest.json"><meta name="theme-color" content="#1d4ed8">'
+        if "<head>" in body and pwa_head:
+            body = body.replace("<head>", "<head>" + pwa_head, 1)
+        modal = ""
+        if "servuyecTermsModal" not in body:
+            modal += """
+<div id="servuyecTermsModal" style="position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,.78);display:flex;align-items:center;justify-content:center;padding:16px;">
+  <div style="background:#fff;color:#111827;max-width:520px;width:100%;border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.35);font-family:system-ui,sans-serif;">
+    <h2 style="margin:0 0 8px;font-size:19px;color:#1d4ed8;">Términos y Condiciones — Servuyec</h2>
+    <div style="max-height:220px;overflow:auto;border:1px solid #e5e7eb;border-radius:10px;padding:12px;font-size:13px;line-height:1.5;background:#f9fafb;margin-bottom:14px;">
+      <p><strong>1. Uso del servicio:</strong> Servuyec permite crear cotizaciones en PDF, gestionar saldos y compartir enlaces o mensajes por WhatsApp.</p>
+      <p><strong>2. Responsabilidad:</strong> Precios, garantías y acuerdos comerciales corresponden al usuario y su cliente.</p>
+      <p><strong>3. Datos:</strong> El usuario declara contar con autorización para registrar y contactar los datos de sus clientes.</p>
+      <p><strong>4. Disponibilidad:</strong> Sujeto a mantenimiento o fallas de terceros; se recomienda respaldar información importante.</p>
+      <p style="margin-bottom:0;"><a href="/terminos" target="_blank" style="color:#1d4ed8;">Ver documento completo</a></p>
+    </div>
+    <label style="display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;margin-bottom:14px;">
+      <input type="radio" id="servuyecTermsRadio" name="servuyecTermsRadio" style="width:18px;height:18px;accent-color:#1d4ed8;">
+      <span>Acepto los términos y condiciones</span>
+    </label>
+    <button type="button" id="servuyecTermsBtn" disabled style="width:100%;padding:12px;border:0;border-radius:10px;font-size:15px;font-weight:600;background:#9ca3af;color:#fff;cursor:not-allowed;">
+      Aceptar y continuar
+    </button>
+  </div>
+</div>
+<script>
+(function(){
+  const KEY = "servuyec_terms_accepted_v1";
+  const modal = document.getElementById("servuyecTermsModal");
+  const radio = document.getElementById("servuyecTermsRadio");
+  const btn = document.getElementById("servuyecTermsBtn");
+  if (!modal || !radio || !btn) return;
+  if (localStorage.getItem(KEY) === "1") {
+    modal.remove();
+    return;
+  }
+  radio.addEventListener("change", function(){
+    if (radio.checked) {
+      btn.disabled = false;
+      btn.style.background = "#1d4ed8";
+      btn.style.cursor = "pointer";
+    }
+  });
+  btn.addEventListener("click", function(){
+    if (!radio.checked) return;
+    localStorage.setItem(KEY, "1");
+    modal.remove();
+  });
+})();
+</script>
+"""
+        sw_script = ""
+        if "serviceWorker.register" not in body:
+            sw_script = """
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function(){});
+  });
+}
+</script>
+"""
+        response.set_data(body.replace("</body>", modal + sw_script + "</body>", 1))
+    except Exception:
+        pass
+    return response
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5050))
@@ -1369,3 +1468,11 @@ def _inject_pro_evidence_panel(response):
                 body = body.replace("</body>", panel + "</body>", 1)
         response.set_data(body)
     return response
+
+@app.route("/favicon.ico")
+def favicon_ico():
+    icon = Path("static/icon-192.png")
+    if icon.exists():
+        return icon.read_bytes(), 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=86400"}
+    return "", 204
+

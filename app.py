@@ -297,7 +297,7 @@ AUTH_TEMPLATE = """
     }
 
   </script>
-</body>
+<script>if("serviceWorker"in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("/sw.js",{scope:"/"}).catch(()=>{}));}</script></body>
 </html>
 """
 
@@ -1157,6 +1157,12 @@ def _inject_servuyec_pro_ui(response):
             body = body.replace(target, _PRO_PANEL_HTML + target, 1)
             response.set_data(body)
     return response
+
+@app.route("/sw.js")
+def pwa_sw():
+    resp = app.send_static_file("sw.js")
+    resp.headers["Service-Worker-Allowed"] = "/"
+    return resp
 
 @app.route("/manifest.json")
 def pwa_manifest():

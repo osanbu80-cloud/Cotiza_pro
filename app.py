@@ -178,7 +178,7 @@ AUTH_TEMPLATE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Servuyec</title>
+  <title>Coti Rapi</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
@@ -201,7 +201,7 @@ AUTH_TEMPLATE = """
 <link rel="manifest" href="/manifest.json"><link rel="icon" href="/static/icon-192.png"></head>
 <body>
   <div class="box">
-    <h1>Servuyec</h1>
+    <h1>Coti Rapi</h1>
     <div class="sub">Cotizaciones PDF, control de saldos y cobros por WhatsApp</div>
 
     {% if error %}<div class="err">{{ error }}</div>{% endif %}
@@ -307,7 +307,7 @@ APP_TEMPLATE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Servuyec — {{ usuario.nombre_comercial }}</title>
+  <title>Coti Rapi — {{ usuario.nombre_comercial }}</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
@@ -1170,12 +1170,12 @@ def terminos_condiciones():
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <link rel="manifest" href="/manifest.json">
     <meta name="theme-color" content="#1d4ed8">
-    <title>Términos y Condiciones - Servuyec</title>
+    <title>Términos y Condiciones - Coti Rapi</title>
     <style>body{font-family:system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 16px;line-height:1.55;color:#111827}h1{color:#1d4ed8}</style>
     </head><body>
-    <h1>Términos y Condiciones de Uso — Servuyec</h1>
+    <h1>Términos y Condiciones de Uso — Coti Rapi</h1>
     <p><strong>Última actualización:</strong> diciembre de 2026.</p>
-    <h2>1. Servicio</h2><p>Servuyec facilita la creación de cotizaciones en PDF, control de saldos y envío de información por WhatsApp. La relación comercial y garantía del trabajo corresponden exclusivamente al usuario y su cliente.</p>
+    <h2>1. Servicio</h2><p>Coti Rapi facilita la creación de cotizaciones en PDF, control de saldos y envío de información por WhatsApp. La relación comercial y garantía del trabajo corresponden exclusivamente al usuario y su cliente.</p>
     <h2>2. Cuentas y Plan PRO</h2><p>El usuario es responsable por el acceso a su cuenta. Las funciones PRO y activaciones están sujetas a verificación y políticas internas.</p>
     <h2>3. Datos y Privacidad</h2><p>Los datos de clientes y órdenes ingresados se usan para prestar el servicio. El usuario declara contar con autorización para tratar los números y contactos que registra.</p>
     <h2>4. Disponibilidad</h2><p>El servicio puede presentar interrupciones por mantenimiento o fallas de terceros. Se recomienda mantener copias de seguridad de la información crítica.</p>
@@ -1208,9 +1208,9 @@ def _inject_terms_and_pwa(response):
             modal += """
 <div id="servuyecTermsModal" style="position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,.78);display:flex;align-items:center;justify-content:center;padding:16px;">
   <div style="background:#fff;color:#111827;max-width:520px;width:100%;border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.35);font-family:system-ui,sans-serif;">
-    <h2 style="margin:0 0 8px;font-size:19px;color:#1d4ed8;">Términos y Condiciones — Servuyec</h2>
+    <h2 style="margin:0 0 8px;font-size:19px;color:#1d4ed8;">Términos y Condiciones — Coti Rapi</h2>
     <div style="max-height:220px;overflow:auto;border:1px solid #e5e7eb;border-radius:10px;padding:12px;font-size:13px;line-height:1.5;background:#f9fafb;margin-bottom:14px;">
-      <p><strong>1. Uso del servicio:</strong> Servuyec permite crear cotizaciones en PDF, gestionar saldos y compartir enlaces o mensajes por WhatsApp.</p>
+      <p><strong>1. Uso del servicio:</strong> Coti Rapi permite crear cotizaciones en PDF, gestionar saldos y compartir enlaces o mensajes por WhatsApp.</p>
       <p><strong>2. Responsabilidad:</strong> Precios, garantías y acuerdos comerciales corresponden al usuario y su cliente.</p>
       <p><strong>3. Datos:</strong> El usuario declara contar con autorización para registrar y contactar los datos de sus clientes.</p>
       <p><strong>4. Disponibilidad:</strong> Sujeto a mantenimiento o fallas de terceros; se recomienda respaldar información importante.</p>

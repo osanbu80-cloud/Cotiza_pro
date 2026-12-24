@@ -178,7 +178,7 @@ AUTH_TEMPLATE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Cotiza Pro</title>
+  <title>CotizaPro</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
@@ -203,6 +203,14 @@ AUTH_TEMPLATE = """
 .brand-hook-title{font-size:clamp(2rem,7vw,2.75rem);font-weight:900;letter-spacing:-0.03em;line-height:1;background:linear-gradient(135deg,#0f172a 0%,#1d4ed8 48%,#0284c7 100%);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 6px 18px rgba(29,78,216,.24))}
 .brand-hook-badge{font-size:.72rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase;padding:4px 9px;border-radius:999px;color:#fef08a;background:linear-gradient(135deg,#0f172a,#1e3a8a);border:1px solid rgba(250,204,21,.55);box-shadow:0 4px 12px rgba(15,23,42,.22)}
 </style>
+  <meta property="og:title" content="CotizaPro">
+  <meta name="twitter:title" content="CotizaPro">
+  <meta property="og:description" content="Cotizaciones PDF, control de saldos y cobros por WhatsApp">
+  <meta name="twitter:description" content="Cotizaciones PDF, control de saldos y cobros por WhatsApp">
+  <meta property="og:image" content="https://cotiza-pro-1-d6i7.onrender.com/static/icon-512.png?v=20261223b">
+  <meta name="twitter:image" content="https://cotiza-pro-1-d6i7.onrender.com/static/icon-512.png?v=20261223b">
+  <meta property="og:image:secure_url" content="https://cotiza-pro-1-d6i7.onrender.com/static/icon-512.png?v=20261223b">
+  <meta property="og:site_name" content="CotizaPro">
 </head>
 <body>
   <div class="box">

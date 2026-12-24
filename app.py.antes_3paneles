@@ -1,0 +1,380 @@
+import os, re, sqlite3
+from datetime import datetime
+from flask import Flask, request, redirect, url_for, session, render_template_string, Response
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or "servuyec_key_2026"
+FREE_QUOTA = int(os.environ.get("FREE_QUOTA", "10"))
+RAW_DB = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = bool(RAW_DB)
+
+if USE_PG:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+    PG_URL = RAW_DB.replace("postgres://", "postgresql://", 1) if RAW_DB.startswith("postgres://") else RAW_DB
+else:
+    DB_FILE = os.environ.get("SQLITE_PATH", "servuyec.db")
+
+class _PgCur:
+    def __init__(self, c): self._c = c
+    def _q(self, s):
+        return s.replace("?", "%s") if isinstance(s, str) else s
+    def execute(self, s, p=None):
+        q = self._q(s)
+        return self._c.execute(q, p) if p is not None else self._c.execute(q)
+    def executemany(self, s, seq):
+        return self._c.executemany(self._q(s), seq)
+    def __getattr__(self, n): return getattr(self._c, n)
+
+class _PgConn:
+    def __init__(self, c): self._c = c
+    def cursor(self, *a, **kw): return _PgCur(self._c.cursor(*a, **kw))
+    def __getattr__(self, n): return getattr(self._c, n)
+
+def get_conn():
+    if USE_PG:
+        return _PgConn(psycopg2.connect(PG_URL, cursor_factory=RealDictCursor))
+    c = sqlite3.connect(DB_FILE)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    if USE_PG:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id SERIAL PRIMARY KEY,
+                acceso TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                nombre_comercial TEXT DEFAULT '',
+                telefono TEXT DEFAULT '',
+                ciudad TEXT DEFAULT 'Cali, Colombia',
+                cuentas_pago TEXT DEFAULT '',
+                cotizaciones_restantes INTEGER DEFAULT 10,
+                creado_en TEXT DEFAULT ''
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cotizaciones (
+                id SERIAL PRIMARY KEY,
+                usuario_id INTEGER NOT NULL,
+                cliente TEXT NOT NULL,
+                servicio TEXT NOT NULL,
+                total DOUBLE PRECISION DEFAULT 0,
+                abono DOUBLE PRECISION DEFAULT 0,
+                estado TEXT DEFAULT 'Pendiente',
+                creado_en TEXT DEFAULT ''
+            )
+        """)
+    else:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                acceso TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                nombre_comercial TEXT DEFAULT '',
+                telefono TEXT DEFAULT '',
+                ciudad TEXT DEFAULT 'Cali, Colombia',
+                cuentas_pago TEXT DEFAULT '',
+                cotizaciones_restantes INTEGER DEFAULT 10,
+                creado_en TEXT DEFAULT ''
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cotizaciones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usuario_id INTEGER NOT NULL,
+                cliente TEXT NOT NULL,
+                servicio TEXT NOT NULL,
+                total REAL DEFAULT 0,
+                abono REAL DEFAULT 0,
+                estado TEXT DEFAULT 'Pendiente',
+                creado_en TEXT DEFAULT ''
+            )
+        """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def _g(row, k, idx=0, d=None):
+    if row is None: return d
+    if isinstance(row, dict): return row.get(k, d)
+    if hasattr(row, "keys") and k in row.keys(): return row[k]
+    try: return row[idx]
+    except Exception: return d
+
+def _user():
+    uid = session.get("usuario_id")
+    if not uid: return None
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM usuarios WHERE id = ?", (uid,))
+    r = cur.fetchone()
+    conn.close()
+    if not r:
+        session.pop("usuario_id", None)
+        return None
+    return {
+        "id": _g(r, "id", 0),
+        "acceso": _g(r, "acceso", 1, ""),
+        "nombre_comercial": _g(r, "nombre_comercial", 3, ""),
+        "telefono": _g(r, "telefono", 4, ""),
+        "ciudad": _g(r, "ciudad", 5, "Cali, Colombia"),
+        "cuentas_pago": _g(r, "cuentas_pago", 6, ""),
+    }
+
+HTML_AUTH = """
+<!doctype html><html lang="es"><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Servuyec</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef3f9;margin:0;padding:18px;display:flex;justify-content:center}
+.card{background:#fff;max-width:440px;width:100%;padding:22px;border-radius:16px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+h1{color:#1d5fd6;text-align:center;margin:0 0 6px}
+.sub{color:#555;text-align:center;margin:0 0 18px;font-size:14px}
+.tabs{display:flex;background:#eef2f7;border-radius:10px;padding:4px;margin-bottom:18px}
+.tabs button{flex:1;border:0;background:transparent;padding:10px;border-radius:8px;font-weight:700;cursor:pointer}
+.tabs button.active{background:#fff;color:#1d5fd6}
+label{display:block;font-size:13px;font-weight:700;margin:10px 0 4px}
+input{width:100%;box-sizing:border-box;padding:11px;border:1px solid #cfd8e3;border-radius:10px;font-size:15px}
+.btn{width:100%;margin-top:16px;padding:13px;border:0;border-radius:10px;background:#1d5fd6;color:#fff;font-size:16px;font-weight:700;cursor:pointer}
+.err{background:#fee2e2;color:#991b1b;padding:10px;border-radius:8px;margin-bottom:12px;font-size:14px}
+.hidden{display:none}
+</style></head><body><div class="card">
+<h1>Servuyec</h1>
+<p class="sub">Cotizaciones PDF, control de saldos y cobros por WhatsApp</p>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<div class="tabs">
+  <button type="button" id="b-login" class="{{ 'active' if tab!='register' else '' }}" onclick="m('login')">Iniciar Sesión</button>
+  <button type="button" id="b-reg" class="{{ 'active' if tab=='register' else '' }}" onclick="m('register')">Crear Cuenta</button>
+</div>
+<form id="f-login" method="POST" action="/login" class="{{ 'hidden' if tab=='register' else '' }}">
+  <label>Correo o celular de acceso</label>
+  <input name="acceso" value="{{ acceso_prev or '' }}" required placeholder="Ej: 3151234567 o correo@ejemplo.com">
+  <label>Contraseña</label>
+  <input type="password" name="password" minlength="4" required placeholder="Mínimo 4 caracteres">
+  <button class="btn" type="submit">Entrar a mi cuenta</button>
+</form>
+<form id="f-reg" method="POST" action="/register" class="{{ '' if tab=='register' else 'hidden' }}">
+  <label>Correo o celular de acceso</label>
+  <input name="acceso" value="{{ acceso_prev or '' }}" required placeholder="Ej: 3151234567 o correo@ejemplo.com">
+  <label>Contraseña</label>
+  <input type="password" name="password" minlength="4" required placeholder="Mínimo 4 caracteres">
+  <label>Nombre comercial o tuyo</label>
+  <input name="nombre_comercial" placeholder="Ej: Nora loiza">
+  <label>Teléfono / WhatsApp (sale en el PDF)</label>
+  <input name="telefono" placeholder="Ej: 3151234567">
+  <label>Ciudad</label>
+  <input name="ciudad" value="Cali, Colombia">
+  <label>Cuentas para recibir pagos (Nequi / Bancolombia)</label>
+  <input name="cuentas_pago" placeholder="Ej: Nequi 3151234567 / Bancolombia Aho">
+  <button class="btn" type="submit">Crear cuenta y entrar</button>
+</form>
+</div>
+<script>
+function m(x){
+  document.getElementById('f-login').classList.toggle('hidden', x!=='login');
+  document.getElementById('f-reg').classList.toggle('hidden', x!=='register');
+  document.getElementById('b-login').classList.toggle('active', x==='login');
+  document.getElementById('b-reg').classList.toggle('active', x==='register');
+}
+</script></body></html>
+"""
+
+HTML_APP = """
+<!doctype html><html lang="es"><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Servuyec</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef3f9;margin:0;padding:16px}
+.wrap{max-width:780px;margin:0 auto}
+.top{background:#1d5fd6;color:#fff;padding:14px 18px;border-radius:14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.card{background:#fff;padding:18px;border-radius:14px;box-shadow:0 4px 16px rgba(0,0,0,.06);margin-bottom:16px}
+input,select{width:100%;box-sizing:border-box;padding:10px;border:1px solid #cfd8e3;border-radius:8px;margin-bottom:10px;font-size:14px}
+.btn{background:#1d5fd6;color:#fff;border:0;padding:10px 14px;border-radius:8px;font-weight:700;cursor:pointer;text-decoration:none;display:inline-block}
+.btn-wa{background:#16a34a}
+.btn-out{background:#fff;color:#1d5fd6}
+.item{border-top:1px solid #e5e7eb;padding:12px 0;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+</style></head><body><div class="wrap">
+<div class="top">
+  <div><strong>{{ user.nombre_comercial or user.acceso }}</strong><br><small>{{ user.ciudad }}</small></div>
+  <a class="btn btn-out" href="/logout">Salir</a>
+</div>
+<div class="card">
+  <h3>Nueva cotización</h3>
+  <form method="POST" action="/cotizar">
+    <input name="cliente" required placeholder="Nombre del cliente">
+    <input name="servicio" required placeholder="Servicio (Ej: Mantenimiento / Techo)">
+    <input type="number" step="0.01" name="total" required placeholder="Valor total">
+    <input type="number" step="0.01" name="abono" value="0" placeholder="Abono inicial">
+    <button class="btn" type="submit">Guardar cotización</button>
+  </form>
+</div>
+<div class="card">
+  <h3>Cotizaciones ({{ cots|length }})</h3>
+  {% for c in cots %}
+  {% set saldo = (c.total or 0) - (c.abono or 0) %}
+  <div class="item">
+    <div>
+      <strong>#{{ c.id }} - {{ c.cliente }}</strong> ({{ c.estado }})<br>
+      <small>{{ c.servicio }} | Total: ${{ c.total }} | Abono: ${{ c.abono }} | Saldo: ${{ saldo }}</small>
+    </div>
+    <div>
+      <a class="btn" href="/pdf/{{ c.id }}" target="_blank">PDF</a>
+      <a class="btn btn-wa" target="_blank" href="https://wa.me/?text=Cotizacion%20%23{{ c.id }}%20-%20{{ c.cliente|urlencode }}:%20{{ c.servicio|urlencode }}%20Total:%20${{ c.total }}%20Saldo:%20${{ saldo }}">WhatsApp</a>
+      <form method="POST" action="/estado/{{ c.id }}" style="display:inline">
+        <select name="estado" onchange="this.form.submit()" style="width:auto;display:inline;margin:0">
+          <option {{ 'selected' if c.estado=='Pendiente' }}>Pendiente</option>
+          <option {{ 'selected' if c.estado=='Aprobada' }}>Aprobada</option>
+          <option {{ 'selected' if c.estado=='Pagada' }}>Pagada</option>
+        </select>
+      </form>
+    </div>
+  </div>
+  {% else %}<p>Aún no has creado cotizaciones.</p>{% endfor %}
+</div>
+</div></body></html>
+"""
+
+@app.route("/")
+def index():
+    init_db()
+    u = _user()
+    if not u:
+        return render_template_string(HTML_AUTH, tab="login", error=request.args.get("error"), acceso_prev=request.args.get("acceso", ""))
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM cotizaciones WHERE usuario_id = ? ORDER BY id DESC", (u["id"],))
+    rows = cur.fetchall()
+    conn.close()
+    cots = [{
+        "id": _g(r, "id", 0),
+        "cliente": _g(r, "cliente", 2, ""),
+        "servicio": _g(r, "servicio", 3, ""),
+        "total": float(_g(r, "total", 4, 0) or 0),
+        "abono": float(_g(r, "abono", 5, 0) or 0),
+        "estado": _g(r, "estado", 6, "Pendiente"),
+    } for r in rows]
+    return render_template_string(HTML_APP, user=u, cots=cots)
+
+@app.route("/auth")
+def auth(): return redirect(url_for("index"))
+
+@app.route("/register", methods=["POST"])
+def register():
+    init_db()
+    acceso = (request.form.get("acceso") or "").strip().lower()
+    password = (request.form.get("password") or "").strip()
+    nombre_comercial = (request.form.get("nombre_comercial") or "").strip()
+    telefono = (request.form.get("telefono") or "").strip()
+    ciudad = (request.form.get("ciudad") or "Cali, Colombia").strip()
+    cuentas_pago = (request.form.get("cuentas_pago") or "").strip()
+    if not acceso or len(password) < 4:
+        return render_template_string(HTML_AUTH, tab="register", error="Ingresa correo o celular y contraseña de mínimo 4 caracteres.", acceso_prev=acceso)
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pw_hash = generate_password_hash(password)
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM usuarios WHERE LOWER(acceso) = ?", (acceso,))
+        if cur.fetchone():
+            conn.close()
+            return render_template_string(HTML_AUTH, tab="login", error="Ese usuario ya está registrado. Inicia sesión con tu contraseña.", acceso_prev=acceso)
+        cur.execute(
+            "INSERT INTO usuarios (acceso, password_hash, nombre_comercial, telefono, ciudad, cuentas_pago, cotizaciones_restantes, creado_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (acceso, pw_hash, nombre_comercial, telefono, ciudad, cuentas_pago, FREE_QUOTA, ahora)
+        )
+        conn.commit()
+        cur.execute("SELECT id FROM usuarios WHERE LOWER(acceso) = ?", (acceso,))
+        row = cur.fetchone()
+        conn.close()
+        session.clear()
+        session["usuario_id"] = _g(row, "id", 0)
+        return redirect(url_for("index"))
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return render_template_string(HTML_AUTH, tab="register", error=f"Error: {e}", acceso_prev=acceso)
+
+@app.route("/login", methods=["POST"])
+def login():
+    init_db()
+    acceso = (request.form.get("acceso") or "").strip().lower()
+    password = (request.form.get("password") or "").strip()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM usuarios WHERE LOWER(acceso) = ?", (acceso,))
+    row = cur.fetchone()
+    conn.close()
+    h = _g(row, "password_hash", 2, "")
+    uid = _g(row, "id", 0)
+    if row and uid and h and check_password_hash(h, password):
+        session.clear()
+        session["usuario_id"] = uid
+        return redirect(url_for("index"))
+    return render_template_string(HTML_AUTH, tab="login", error="Correo/celular o contraseña incorrectos.", acceso_prev=acceso)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("index"))
+
+@app.route("/cotizar", methods=["POST"])
+def cotizar():
+    u = _user()
+    if not u: return redirect(url_for("index"))
+    cliente = (request.form.get("cliente") or "").strip()
+    servicio = (request.form.get("servicio") or "").strip()
+    total = float(request.form.get("total") or 0)
+    abono = float(request.form.get("abono") or 0)
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if cliente and servicio:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO cotizaciones (usuario_id, cliente, servicio, total, abono, estado, creado_en) VALUES (?, ?, ?, ?, ?, 'Pendiente', ?)",
+                    (u["id"], cliente, servicio, total, abono, ahora))
+        conn.commit()
+        conn.close()
+    return redirect(url_for("index"))
+
+@app.route("/estado/<int:cid>", methods=["POST"])
+def estado(cid):
+    u = _user()
+    if not u: return redirect(url_for("index"))
+    est = (request.form.get("estado") or "Pendiente").strip()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("UPDATE cotizaciones SET estado = ? WHERE id = ? AND usuario_id = ?", (est, cid, u["id"]))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("index"))
+
+@app.route("/pdf/<int:cid>")
+def pdf(cid):
+    u = _user()
+    if not u: return redirect(url_for("index"))
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM cotizaciones WHERE id = ? AND usuario_id = ?", (cid, u["id"]))
+    r = cur.fetchone()
+    conn.close()
+    if not r: return "No encontrada", 404
+    cliente = _g(r, "cliente", 2, "")
+    servicio = _g(r, "servicio", 3, "")
+    total = float(_g(r, "total", 4, 0) or 0)
+    abono = float(_g(r, "abono", 5, 0) or 0)
+    saldo = total - abono
+    body = f"BT /F1 12 Tf 40 740 Td (COTIZACION #{cid} - {cliente}) Tj 0 -22 Td (Servicio: {servicio} | Total: ${total:.2f} | Saldo: ${saldo:.2f}) Tj ET\n"
+    raw = (
+        f"%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+        f"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+        f"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n"
+        f"4 0 obj<< /Length {len(body)} >>stream\n{body}endstream endobj\n"
+        f"5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n"
+        f"xref\n0 6\n0000000000 65535 f \ntrailer<< /Root 1 0 R /Size 6 >>\nstartxref\n320\n%%EOF"
+    ).encode("latin-1", errors="replace")
+    return Response(raw, mimetype="application/pdf", headers={"Content-Disposition": f"inline; filename=cotizacion_{cid}.pdf"})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5050)), debug=False)

@@ -4,3 +4,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 .env
+app.py.bak_*
+app.py.antes_*
+*respaldo_auto*
+*.bak

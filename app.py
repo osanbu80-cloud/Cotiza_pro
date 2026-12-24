@@ -497,15 +497,9 @@ APP_TEMPLATE = """
             {{ o.trabajo }} | Anticipo: {{ fmt_cop(o.anticipo) }} | Saldo: <strong>{{ fmt_cop(o.saldo) }}</strong> | {{ o.creado_en }}
           </div>
           <div class="orden-btns">
-            <a href="{{ url_for('descargar_pdf', orden_id=o.id) }}" class="mini-btn b-pdf">Descargar PDF</a>
+            <a href="{{ url_for('descargar_pdf', orden_id=o.id) }}" class="mini-btn b-pdf">Descargar PDF y enviar por WhatsApp</a>
             {% set wsp_msg = "Hola " ~ o.cliente_nombre ~ ", cotización " ~ o.numero_orden ~ " (" ~ o.trabajo ~ ") por " ~ fmt_cop(o.total) ~ ", saldo pendiente " ~ fmt_cop(o.saldo) ~ ". Consignar a: " ~ (usuario.cuentas_pago or usuario.telefono or "consultar") ~ "." %}
             {% set tel_clean = (o.cliente_whatsapp or '') | replace(' ', '') | replace('-', '') | replace('+', '') %}
-            <button type="button" class="mini-btn b-wsp"
-              data-pdf-url="{{ url_for('descargar_pdf', orden_id=o.id) }}"
-              data-filename="{{ o.numero_orden }}.pdf"
-              data-wsp-text="{{ wsp_msg | e }}"
-              data-tel="{{ tel_clean }}"
-              onclick="compartirPdfWhatsapp(this)">Enviar por WhatsApp</button>
             {% if st != 'Pagada' and st != 'Cancelada' %}
               <form method="POST" action="{{ url_for('marcar_pagada', orden_id=o.id) }}" style="display:inline; margin:0;">
                 <button type="submit" class="mini-btn b-pay">Marcar como pagada</button>

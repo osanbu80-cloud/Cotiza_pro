@@ -198,10 +198,15 @@ AUTH_TEMPLATE = """
     .err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; padding: 10px 12px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
     .hidden { display: none; }
   </style>
-<link rel="manifest" href="/manifest.json"><link rel="icon" href="/static/icon-192.png"></head>
+<link rel="manifest" href="/manifest.json"><link rel="icon" href="/static/icon-192.png"><style id="cotiza-pro-hook-style">
+.brand-hook-wrap{display:inline-flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin:0 auto 6px}
+.brand-hook-title{font-size:clamp(2rem,7vw,2.75rem);font-weight:900;letter-spacing:-0.03em;line-height:1;background:linear-gradient(135deg,#0f172a 0%,#1d4ed8 48%,#0284c7 100%);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 6px 18px rgba(29,78,216,.24))}
+.brand-hook-badge{font-size:.72rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase;padding:4px 9px;border-radius:999px;color:#fef08a;background:linear-gradient(135deg,#0f172a,#1e3a8a);border:1px solid rgba(250,204,21,.55);box-shadow:0 4px 12px rgba(15,23,42,.22)}
+</style>
+</head>
 <body>
   <div class="box">
-    <h1>Cotiza Pro</h1>
+    <h1><span class="brand-hook-wrap"><span class="brand-hook-title">Cotiza Pro</span><span class="brand-hook-badge">⚡ FLASH</span></span></h1>
     <div class="sub">Cotizaciones PDF, control de saldos y cobros por WhatsApp</div>
 
     {% if error %}<div class="err">{{ error }}</div>{% endif %}

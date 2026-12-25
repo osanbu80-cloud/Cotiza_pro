@@ -498,6 +498,8 @@ APP_TEMPLATE = """
           </div>
           <div class="orden-btns">
             <a href="{{ url_for('descargar_pdf', orden_id=o.id) }}" class="mini-btn b-pdf">Descargar PDF y enviar por WhatsApp</a>
+        <form method="POST" action="{{ url_for('marcar_pagada', orden_id=o.id) }}" style="display:inline;"><input type="hidden" name="factura_terminacion" value="1"><button type="submit" class="mini-btn b-pay">Pagada</button></form>
+        <form method="POST" action="{{ url_for('eliminar_orden', orden_id=o.id) }}" style="display:inline;" onsubmit="return confirm('¿Eliminar esta cotización?');"><button type="submit" class="mini-btn b-del">Eliminar cotización</button></form>
             {% set wsp_msg = "Hola " ~ o.cliente_nombre ~ ", cotización " ~ o.numero_orden ~ " (" ~ o.trabajo ~ ") por " ~ fmt_cop(o.total) ~ ", saldo pendiente " ~ fmt_cop(o.saldo) ~ ". Consignar a: " ~ (usuario.cuentas_pago or usuario.telefono or "consultar") ~ "." %}
             {% set tel_clean = (o.cliente_whatsapp or '') | replace(' ', '') | replace('-', '') | replace('+', '') %}
             {% if st != 'Pagada' and st != 'Cancelada' %}
@@ -875,6 +877,8 @@ def marcar_pagada(orden_id):
         session["msg"] = f"Cotización {orden['numero_orden']} marcada como pagada."
     conn.close()
     session["tab"] = "ordenes"
+    if request.form.get("factura_terminacion") == "1":
+        return redirect(url_for("descargar_pdf", orden_id=orden_id, tipo="terminacion"))
     return redirect(url_for("index"))
 
 
@@ -899,9 +903,21 @@ def cancelar_orden(orden_id):
     return redirect(url_for("index"))
 
 
+@app.route("/orden/<int:orden_id>/eliminar", methods=["POST"])
+def eliminar_orden(orden_id):
+    conn = get_db() if "get_db" in globals() else None
+    if conn is not None:
+        try:
+            conn.execute("DELETE FROM ordenes WHERE id = ?", (orden_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    return redirect(url_for("ordenes") if "ordenes" in app.view_functions else request.referrer or "/")
+
 @app.route("/orden/<int:orden_id>/pdf", methods=["GET"])
 @login_required
 def descargar_pdf(orden_id):
+    es_terminacion = request.args.get("tipo") == "terminacion"
     uid = session["usuario_id"]
     conn = get_conn()
     orden = conn.execute(

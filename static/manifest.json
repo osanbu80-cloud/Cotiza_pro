@@ -1,0 +1,9 @@
+{
+  "name": "Cotiza Global MVP",
+  "short_name": "CotizaGlobal",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": []
+}

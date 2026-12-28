@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: cotiza-global-mvp
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 2 --threads 4
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: APP_NAME
+        value: Cotiza Global
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cotiza-global-db
+          property: connectionString
+databases:
+  - name: cotiza-global-db
+    plan: free

@@ -986,3 +986,33 @@ def cotiza_eh_500(err):
             "<h3>Error interno del servidor</h3>"
             f"<p style=color:#b91c1c;background:#fef2f2;padding:10px;border-radius:8px>{msg}</p>"
             "<p><a href=/auth>Volver a iniciar sesión</a> · <a href=/>Ir al inicio</a></p></body>", 500)
+
+# === PWA_AUTO_ROUTES ===
+from flask import send_from_directory, make_response
+
+@app.route("/manifest.json")
+def pwa_manifest_root():
+    resp = make_response(send_from_directory("static", "manifest.json"))
+    resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+@app.route("/sw.js")
+def pwa_sw_root():
+    resp = make_response(send_from_directory("static", "sw.js"))
+    resp.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    resp.headers["Service-Worker-Allowed"] = "/"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+@app.route("/icon-192.png")
+def pwa_icon_192():
+    return send_from_directory("static", "icon-192.png", mimetype="image/png")
+
+@app.route("/icon-512.png")
+def pwa_icon_512():
+    return send_from_directory("static", "icon-512.png", mimetype="image/png")
+
+@app.route("/apple-touch-icon.png")
+def pwa_apple_icon():
+    return send_from_directory("static", "apple-touch-icon.png", mimetype="image/png")
